@@ -230,12 +230,16 @@ namespace VerticalSheetTabs
                 RectangleF bounds = PictureBounds();
                 if (bounds.IsEmpty) return;
                 var p = new PointF(e.X, e.Y);
-                // (a frame that is outside the turned picture, as it came from the settings, is brought inside before it is held: the limit
-                // of the drag keeps a frame inside only if it is inside to begin with)
-                if (_limit && !Live(bounds).IsIdentity) FitToPicture();
                 RectangleF frame = Frame(bounds);
                 CropHandle h = CropDrag.HitTest(frame, p, Dip(8), !_crop.IsFull);
-                if (h == CropHandle.None) return;
+                if (h == CropHandle.None) return;   // (a click that holds nothing changes nothing)
+                // (a frame that is outside the turned picture, as it came from the settings, is brought inside once it is held: the limit
+                // of the drag keeps a frame inside only if it is inside to begin with)
+                if (_limit && !Live(bounds).IsIdentity)
+                {
+                    FitToPicture();
+                    frame = Frame(bounds);
+                }
                 _hold = h;
                 _holdFrame = frame;
                 _holdPoint = p;

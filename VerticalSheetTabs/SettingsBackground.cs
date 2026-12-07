@@ -238,8 +238,9 @@ namespace VerticalSheetTabs
             int leftWidth = _left.PreferredSize.Width;
             int previewWidth = PreviewGroup.Width + PreviewGroup.Margin.Horizontal;
             _body.AutoSize = false;
-            _body.ColumnStyles[0] = new ColumnStyle(SizeType.Absolute, leftWidth);
-            _body.ColumnStyles[1] = new ColumnStyle(SizeType.Absolute, previewWidth);
+            // (the columns share the width in the proportion of their natural widths: they keep that when the form is scaled afterwards)
+            _body.ColumnStyles[0] = new ColumnStyle(SizeType.Percent, leftWidth);
+            _body.ColumnStyles[1] = new ColumnStyle(SizeType.Percent, previewWidth);
             _body.Width = leftWidth + previewWidth;
             _body.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
             _body.RowStyles[0] = new RowStyle(SizeType.Percent, 100);

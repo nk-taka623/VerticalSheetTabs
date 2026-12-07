@@ -449,6 +449,23 @@ namespace VerticalSheetTabs.Tests
                 True(BitConverter.DoubleToInt64Bits(RotationMath.SnapDegrees(-1, 5)) == 0, "no negative zero");
                 True(RotationMath.SnapDegrees(33.3, 0) == 33.3, "a step of 0 does not change the angle");
             });
+            Test("RotationMath: a landscape picture turned by 90 degrees limits the frame by the turned picture only", () =>
+            {
+                // the picture 400 x 200 at (100, 100); turned by 90 degrees (zoom 1) it is 200 wide and 400 high (the area is larger than the picture)
+                var bounds = new System.Drawing.RectangleF(100, 100, 400, 200);
+                var turned = new WallpaperRotation(90, 1.0);
+                System.Drawing.PointF[] corners = RotationMath.Corners(turned, bounds);
+                // a frame inside the turned picture, but above the place the picture had before the turn (y < 100)
+                var inside = new System.Drawing.RectangleF(270, 20, 60, 60);
+                True(RotationMath.FrameInside(corners, inside, 0), "inside the turned picture");
+                True(!bounds.Contains(inside), "outside the old bounds");
+                System.Drawing.RectangleF fitted;
+                True(RotationMath.FitFrame(inside, corners, 0, out fitted) && fitted.Equals(inside), "kept as it is (not fitted against the old bounds)");
+                // a frame beyond the turned picture is made smaller to fit it
+                var outside = new System.Drawing.RectangleF(150, 150, 200, 100);
+                True(!RotationMath.FrameInside(corners, outside, 0), "outside the turned picture");
+                True(RotationMath.FitFrame(outside, corners, 0, out fitted) && RotationMath.FrameInside(corners, fitted, 0), "fitted inside the turned picture");
+            });
             Test("RotationMath.FitZoom keeps the corners of the turned picture inside the area", () =>
             {
                 // the picture 400 x 200 in an area 600 x 200: the picture is as high as the area
