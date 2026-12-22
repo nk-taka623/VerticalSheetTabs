@@ -1,5 +1,5 @@
 @startuml
-title VerticalSheetTabs コンポーネント図 (v1.7.9)
+title VerticalSheetTabs コンポーネント図 (v1.7.10)
 left to right direction
 skinparam componentStyle uml2
 skinparam shadowing false
@@ -15,6 +15,7 @@ package "縦並びシートタブ (VSTOアドイン)" as ADDIN {
   component "入口" as ENTRY {
     component "ThisAddIn" as ThisAddIn
     component "RibbonController\nRibbonIcon" as Ribbon
+    component "AddInLog\n(不調を調べるためのログ)" as AddInLog
   }
 
   component "制御 (Excelとのやりとり)" as CTRL {
@@ -59,6 +60,7 @@ package "縦並びシートタブ (VSTOアドイン)" as ADDIN {
 }
 
 database "PCの設定ファイル\nsettings.ini" as INI
+database "ログ\naddin_log.txt" as LOG
 database "ブック\nカスタムXMLパート / カスタムプロパティ\nVTab.Id・VTab.Progress" as BOOK
 
 ' --- Excel -> アドイン (イベント)
@@ -118,6 +120,7 @@ PaneManager --> SheetHistory
 PaneManager --> SafeXml
 PaneManager --> Wobble : 揺れの種類 (WobbleType)
 PaneManager --> DpiHelper
+PaneManager --> WobbleSounds : 終了時に止める
 FolderStore --> FolderModel
 FolderModel --> SafeXml
 NameRule --> FolderModel
@@ -134,6 +137,9 @@ WorkbookSettings --> NameRule
 PcSettings --> Wobble
 
 ' --- 保存先
+ThisAddIn --> AddInLog
+PaneManager --> AddInLog : 失敗の記録
+AddInLog --> LOG : 書く
 PcSettings --> INI : 読み書き
 PaneManager --> BOOK : 保存時に書く\n(WorkbookBeforeSave)
 FolderStore ..> BOOK : XMLパート・VTab.Id
