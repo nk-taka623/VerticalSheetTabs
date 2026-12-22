@@ -21,14 +21,17 @@ namespace VerticalSheetTabs
             {
                 action();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("event " + action.Method.Name, ex);
                 // Excel is busy, a window or workbook is closing, or the add-in is shutting down.
             }
         }
 
         private void ThisAddIn_Startup(object sender, System.EventArgs e)
         {
+            // (a start without an end in the log: that Excel did not close in the ordinary way)
+            Guard(() => AddInLog.Info("start " + AddInVersion.Text + " Excel " + this.Application.Version + "." + this.Application.Build));
             Guard(() =>
             {
                 DpiHelper.ExcelWindow = new IntPtr(this.Application.Hwnd);
@@ -85,6 +88,7 @@ namespace VerticalSheetTabs
         private void ThisAddIn_Shutdown(object sender, System.EventArgs e)
         {
             Guard(() => { if (_panes != null) { _panes.BadgeEventsWanted = null; SetBadgeEvents(false); _panes.Shutdown(); } });
+            AddInLog.Info("end");
         }
 
         protected override Office.IRibbonExtensibility CreateRibbonExtensibilityObject()
@@ -103,8 +107,9 @@ namespace VerticalSheetTabs
             {
                 _panes.SaveSettings(wb);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("WorkbookBeforeSave", ex);
                 // Never get in the way of the user's save.
             }
         }

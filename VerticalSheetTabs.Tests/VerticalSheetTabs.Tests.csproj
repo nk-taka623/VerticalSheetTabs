@@ -17,6 +17,7 @@
     <Compile Include="..\VerticalSheetTabs\NameRule.cs" Link="Linked\NameRule.cs" />
     <Compile Include="..\VerticalSheetTabs\FolderModel.cs" Link="Linked\FolderModel.cs" />
     <Compile Include="..\VerticalSheetTabs\SafeXml.cs" Link="Linked\SafeXml.cs" />
+    <Compile Include="..\VerticalSheetTabs\AddInLog.cs" Link="Linked\AddInLog.cs" />
     <Compile Include="..\VerticalSheetTabs\TabColorPalette.cs" Link="Linked\TabColorPalette.cs" />
     <Compile Include="..\VerticalSheetTabs\DpiHelper.cs" Link="Linked\DpiHelper.cs" />
     <Compile Include="..\VerticalSheetTabs\Wallpaper.cs" Link="Linked\Wallpaper.cs" />

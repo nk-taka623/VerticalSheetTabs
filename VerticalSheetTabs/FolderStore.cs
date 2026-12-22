@@ -20,17 +20,22 @@ namespace VerticalSheetTabs
             return list;
         }
 
-        public static FolderModel Load(Excel.Workbook wb)
+        // failed: Excel could not give the part now (it was busy). That is not "no folders": the model is marked Unreadable, and the
+        // caller reads it again later and writes nothing until then.
+        public static FolderModel Load(Excel.Workbook wb, out bool failed)
         {
+            failed = false;
             try
             {
                 List<Office.CustomXMLPart> parts = FindAll(wb);
                 // (the newest one: a part that could not be deleted after a newer one was added is old)
                 return parts.Count == 0 ? new FolderModel() : FolderModel.Parse(parts[parts.Count - 1].XML);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                return new FolderModel();
+                AddInLog.Error("FolderStore.Load", ex);
+                failed = true;
+                return FolderModel.NotRead();
             }
         }
 
@@ -65,8 +70,9 @@ namespace VerticalSheetTabs
                 foreach (Office.CustomXMLPart p in parts) DeleteQuietly(p);
                 return true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("FolderStore.Save", ex);
                 return false;
             }
         }
@@ -91,25 +97,34 @@ namespace VerticalSheetTabs
             return SheetKeys(wb, assign, keepSaved, out complete);
         }
 
-        // complete is false when a sheet could not be read (its key is then only a guess, "u:" + index).
+        // complete is false when a sheet has only a guessed key ("u:" + index).
         public static List<string> SheetKeys(Excel.Workbook wb, bool assign, bool keepSaved, out bool complete)
         {
+            HashSet<int> unread;
+            return SheetKeys(wb, assign, keepSaved, out complete, out unread);
+        }
+
+        // unread: the positions (from 0) of the sheets that could not be read. Such a sheet may well have an id. (A sheet that was read,
+        // has none and could not be given one has a guessed key too, but no folder can know it by an id.)
+        public static List<string> SheetKeys(Excel.Workbook wb, bool assign, bool keepSaved, out bool complete, out HashSet<int> unread)
+        {
             complete = true;
+            unread = new HashSet<int>();
             var list = new List<string>();
-            int index = 0;
             bool wasSaved = false;
             bool assigned = false;
             try { wasSaved = wb.Saved; } catch (Exception) { }
             foreach (object o in wb.Sheets)
             {
-                index++;
-                string key = "u:" + index;
+                string key = FolderModel.GuessPrefix + (list.Count + 1);
+                bool read = false;
                 try
                 {
                     var ws = o as Excel.Worksheet;
                     if (ws != null)
                     {
                         string id = ReadId(ws);
+                        read = true;
                         if (id == null && assign)
                         {
                             id = Guid.NewGuid().ToString("N");
@@ -124,9 +139,11 @@ namespace VerticalSheetTabs
                         if (ch != null) key = "n:" + ch.Name;
                     }
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
+                    AddInLog.Error(read ? "SheetKeys (give an id)" : "SheetKeys (read)", ex);
                     complete = false;
+                    if (!read) unread.Add(list.Count);
                 }
                 list.Add(key);
             }

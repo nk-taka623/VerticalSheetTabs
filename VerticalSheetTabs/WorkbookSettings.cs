@@ -189,25 +189,37 @@ namespace VerticalSheetTabs
         {
             var s = new WorkbookSettings();
             PcSettings.ApplyTo(s);
+            s.BookUnread = !s.ReadBook(wb);
+            return s;
+        }
+
+        // Excel could not give the workbook's own settings (it was busy): they are read again later, and not written until then.
+        public bool BookUnread { get; set; }
+
+        // Reads the settings kept in the workbook; false when Excel could not be asked now.
+        public bool ReadBook(Excel.Workbook wb)
+        {
             try
             {
                 dynamic props = wb.CustomDocumentProperties;
                 dynamic mode = Find(props, ModeName);
-                s.LegacyVerticalOnly = mode != null && (string)mode.Value == "B";
+                LegacyVerticalOnly = mode != null && (string)mode.Value == "B";
                 dynamic nameRule = Find(props, NameRuleName);
-                if (nameRule != null) s.NameRule = (string)nameRule.Value == "On";
+                if (nameRule != null) NameRule = (string)nameRule.Value == "On";
                 dynamic width = Find(props, WidthName);
                 if (width != null)
                 {
                     int w = Convert.ToInt32((object)width.Value);
-                    if (w > 0) s.WidthDip = w;
+                    if (w > 0) WidthDip = w;
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Unreadable or malformed properties: fall back to the defaults.
+                AddInLog.Error("WorkbookSettings.ReadBook", ex);
+                // (a property of another kind than ours is malformed: the defaults stay, and reading it again would not help)
+                return !(ex is System.Runtime.InteropServices.COMException);
             }
-            return s;
+            return true;
         }
 
         // The properties older versions kept in the workbook; the PC holds them now.
@@ -230,8 +242,9 @@ namespace VerticalSheetTabs
                     if (old != null) old.Delete();
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("WorkbookSettings.Save", ex);
                 // Read-only or protected workbook: skip silently, nothing else depends on it.
             }
         }
