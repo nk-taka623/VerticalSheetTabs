@@ -1,5 +1,5 @@
 @startuml
-title クラス図: 主なクラスと関係 (v1.7.9)
+title クラス図: 主なクラスと関係 (v1.7.10)
 skinparam shadowing false
 skinparam classAttributeIconSize 0
 skinparam linetype polyline
@@ -25,6 +25,7 @@ class PaneManager {
   +SyncSheetOf(sheet)
   +ShowSettings()
   +SaveSettings(workbook)
+  +NoteClosing(workbook)
   +MarkBadgesDirty(sheet)
   +Shutdown()
 }
@@ -34,11 +35,25 @@ class "PaneManager.Entry" as Entry <<ウィンドウごと>> {
   +Window : Excel.Window
   +Workbook : Excel.Workbook
   +Settings : WorkbookSettings
-  +Folders : FolderModel
+  +Book : BookState
   +History : SheetHistory
   +Badges : Dictionary<string, BadgeInfo>
-  +Busy / Syncing / ProtectAsking : bool
+  +ProtectAsking : bool
   +Failures / AliveRounds : int
+}
+
+class "PaneManager.BookState" as BookState <<ブックごと>> {
+  +Folders : FolderModel
+  +NameRule : bool
+  +Busy / Syncing : bool
+  +FoldersPending / SettingsPending : bool
+  +ClosingChecks : int
+}
+
+class AddInLog <<static>> {
+  +Info(text)
+  +Error(where, ex)
+  +Warn(where, what)
 }
 
 class TabPaneControl <<UserControl>> {
@@ -167,12 +182,17 @@ class WobbleMotion <<static>> {
 
 class WobbleSounds <<static>> {
   +Play(type, volume)
+  +Shutdown()
 }
 
 ThisAddIn *-- PaneManager
 ThisAddIn ..> RibbonController : 作る\n(設定画面を開く Action を渡す)
 PaneManager *-- "0..*" Entry : ウィンドウごとに1つ
 Entry o-- TabPaneControl : Control
+Entry "1..*" o-- BookState : 同じブックのウィンドウで共有
+ThisAddIn ..> AddInLog
+PaneManager ..> AddInLog : 失敗の記録
+PaneManager ..> WobbleSounds : 終了時に止める
 TabPaneControl *-- TabStrip
 TabPaneControl ..> TabColorPalette : 作る
 TabStrip ..> TabPaneControl : イベント

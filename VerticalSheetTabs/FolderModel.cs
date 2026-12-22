@@ -95,6 +95,12 @@ namespace VerticalSheetTabs
         // and the part must not be taken for "no folders" (saving must not delete it).
         public bool Unreadable { get; private set; }
 
+        // The model of a workbook whose part Excel could not give (it was busy): nothing is known about its folders.
+        public static FolderModel NotRead()
+        {
+            return new FolderModel { Unreadable = true };
+        }
+
         // Reads the XML of the custom part. Anything unreadable gives an empty model (no folders), marked Unreadable.
         public static FolderModel Parse(string xml)
         {
@@ -170,6 +176,34 @@ namespace VerticalSheetTabs
         private static string Truncate(string name)
         {
             return name.Length > MaxNameLength ? name.Substring(0, MaxNameLength) : name;
+        }
+
+        // ---- the keys of sheets that could not be read ----
+
+        // The first part of a guessed key (see FolderStore.SheetKeys).
+        public const string GuessPrefix = "u:";
+
+        // A sheet whose key could not be read (unread: the positions) gets the key it had when it was read last under the same name.
+        // The positions that were found that way are taken out of unread. keys and names belong together, and so do knownKeys and knownNames.
+        public static void FillUnreadKeys(IList<string> keys, IList<string> names, ICollection<int> unread, IList<string> knownKeys, IList<string> knownNames)
+        {
+            foreach (int i in unread.ToList())
+            {
+                if (i >= names.Count || i >= keys.Count) continue;
+                int at = knownNames.IndexOf(names[i]);
+                if (at < 0 || at >= knownKeys.Count) continue;
+                string key = knownKeys[at];
+                if (key.StartsWith(GuessPrefix, StringComparison.Ordinal) || keys.Contains(key)) continue;
+                keys[i] = key;
+                unread.Remove(i);
+            }
+        }
+
+        // Some folder has a sheet that is not among these keys: Reconcile would take it out.
+        public bool WouldLoseMembers(ICollection<string> keys)
+        {
+            var have = new HashSet<string>(keys);
+            return Nodes.Any(n => n.IsFolder && n.Sheets.Any(k => !have.Contains(k)));
         }
 
         // ---- keeping the model and Excel's real sheet order together ----

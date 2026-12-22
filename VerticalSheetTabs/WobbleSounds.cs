@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -35,6 +35,7 @@ namespace VerticalSheetTabs
         private static readonly object Lock = new object();
         private static readonly System.Collections.Concurrent.ConcurrentQueue<long> DoneIds = new System.Collections.Concurrent.ConcurrentQueue<long>();
         private static long _nextId;
+        private static volatile bool _closed;
 
         // ---- the waveOut API ----
 
@@ -108,6 +109,7 @@ namespace VerticalSheetTabs
                 if (pcm == null || volume <= 0) return;
                 lock (Lock)
                 {
+                    if (_closed) return;
                     Reap();
                     // the older voices keep their level; the new one is made a little quieter for each sound that is still playing
                     int playing = Voices.Count;
@@ -119,6 +121,25 @@ namespace VerticalSheetTabs
             }
             catch (Exception)
             {
+            }
+        }
+
+        // The add-in is going away: every sound is stopped and its device closed. The device calls OnWaveMessage from a thread of its own;
+        // such a call must not come any more when the add-in is unloaded.
+        public static void Shutdown()
+        {
+            try
+            {
+                _closed = true;
+                lock (Lock)
+                {
+                    foreach (Voice v in Voices) Release(v);
+                    Voices.Clear();
+                }
+            }
+            catch (Exception ex)
+            {
+                AddInLog.Error("WobbleSounds.Shutdown", ex);
             }
         }
 
@@ -176,7 +197,7 @@ namespace VerticalSheetTabs
         // The device tells that a sound is over. Nothing of the waveOut API may be called in this callback, so the voice is only marked.
         private static void OnWaveMessage(IntPtr hwo, uint message, IntPtr instance, IntPtr param1, IntPtr param2)
         {
-            if (message != WomDone) return;
+            if (message != WomDone || _closed) return;
             // no lock here: a thread that holds it may be waiting in waveOutReset or waveOutClose for this very message
             DoneIds.Enqueue(instance.ToInt64());
             ThreadPool.QueueUserWorkItem(_ => { try { lock (Lock) Reap(); } catch (Exception) { } });

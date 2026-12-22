@@ -761,6 +761,84 @@ namespace VerticalSheetTabs.Tests
                 True(b <= t, "no wallpaper when the rows fill the area");
             });
 
+            // ---- sheets that could not be read, and folders that could not be read
+            Func<FolderModel> twoFolders = () =>
+            {
+                var m = new FolderModel();
+                m.Reconcile(new[] { "a", "b", "c", "d" });
+                m.CreateFolder("F", new[] { "b", "c" });
+                return m;
+            };
+            Test("FillUnreadKeys: an unread sheet keeps the key it is known by, wherever it is now", () =>
+            {
+                var keys = new List<string> { "u:1", "a", "u:3" };
+                var unread = new HashSet<int> { 0, 2 };
+                FolderModel.FillUnreadKeys(keys, new[] { "C", "A", "New" }, unread, new[] { "a", "b", "c" }, new[] { "A", "B", "C" });
+                Seq(new[] { "c", "a", "u:3" }, keys);
+                Seq(new[] { "2" }, unread.Select(i => i.ToString()));
+            });
+            Test("FillUnreadKeys: a guess, or a key in use, is not taken over", () =>
+            {
+                var keys = new List<string> { "u:1", "u:2", "b" };
+                var unread = new HashSet<int> { 0, 1 };
+                FolderModel.FillUnreadKeys(keys, new[] { "A", "B", "X" }, unread, new[] { "u:1", "b" }, new[] { "A", "B" });
+                Seq(new[] { "u:1", "u:2", "b" }, keys);
+                Equal(2, unread.Count);
+            });
+            Test("WouldLoseMembers looks at the sheets in folders only", () =>
+            {
+                FolderModel m = twoFolders();
+                True(!m.WouldLoseMembers(new[] { "a", "b", "c", "d" }), "all there");
+                True(!m.WouldLoseMembers(new[] { "u:1", "b", "c", "d" }), "a sheet outside any folder");
+                True(m.WouldLoseMembers(new[] { "a", "b", "u:3", "d" }), "a sheet of a folder");
+                True(!new FolderModel().WouldLoseMembers(new[] { "u:1" }), "no folders");
+            });
+            Test("NotRead is not the same as no folders", () =>
+            {
+                True(FolderModel.NotRead().Unreadable, "unreadable");
+                True(!FolderModel.NotRead().HasFolders, "empty");
+                True(!FolderModel.Parse("").Unreadable, "no part");
+            });
+
+            // ---- the log
+            string logFolder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "vtab_log_" + Guid.NewGuid().ToString("N"));
+            string realLog = AddInLog.Folder;
+            AddInLog.Folder = logFolder;
+            try
+            {
+                Test("The log writes the same trouble once a minute, with the number left out, and no message text", () =>
+                {
+                    var t0 = new DateTime(2026, 1, 1);
+                    AddInLog.Note("sync", "X", t0);
+                    AddInLog.Note("sync", "X", t0.AddSeconds(10));
+                    AddInLog.Note("sync", "X", t0.AddSeconds(59));
+                    AddInLog.Note("other", "X", t0.AddSeconds(59));
+                    AddInLog.Note("sync", "X", t0.AddSeconds(61));
+                    AddInLog.Error("save", new InvalidOperationException("secret name"));
+                    string[] lines = System.IO.File.ReadAllLines(AddInLog.FilePath);
+                    Equal(4, lines.Length);
+                    True(lines[2].EndsWith("! sync: X (+2)"), lines[2]);
+                    True(lines[3].Contains("InvalidOperationException 0x") && !lines[3].Contains("secret"), lines[3]);
+                });
+                Test("A log that has grown too large begins again", () =>
+                {
+                    System.IO.File.WriteAllText(AddInLog.FilePath, new string('x', 600 * 1024));
+                    AddInLog.Info("new");
+                    Equal(1, System.IO.File.ReadAllLines(AddInLog.FilePath).Length);
+                    True(System.IO.File.Exists(System.IO.Path.Combine(logFolder, "addin_log.old.txt")), "old file");
+                });
+                Test("A log that cannot be written disturbs nobody", () =>
+                {
+                    AddInLog.Folder = "?:\\nowhere";
+                    AddInLog.Info("x");
+                });
+            }
+            finally
+            {
+                AddInLog.Folder = realLog;
+                try { System.IO.Directory.Delete(logFolder, true); } catch (Exception) { }
+            }
+
             Console.WriteLine(_run + " tests, " + _failed + " failed");
             return _failed;
         }

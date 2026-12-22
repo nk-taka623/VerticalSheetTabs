@@ -12,8 +12,73 @@ namespace VerticalSheetTabs
     // and keeps each pane's sheet list in sync with its workbook.
     public class PaneManager
     {
+        // What belongs to a workbook, not to one of its windows: a workbook that is open in several windows ("New Window") has one of these,
+        // which their entries share. With one per window, a folder made in one window would be unknown to the others, and lost
+        // when the workbook is saved with the state of another one.
+        private class BookState
+        {
+            // The folder structure; written to the workbook when it is saved.
+            public FolderModel Folders = new FolderModel();
+            // The folder part of the workbook could not be read: it is not deleted when the workbook is saved.
+            public bool FoldersUnreadable;
+            // Excel could not give the folder part, or the settings kept in the workbook, when they were asked for (it was busy). They are
+            // read again (EnsureBookRead); until then the folders are not changed and neither is written.
+            public bool FoldersPending;
+            public bool SettingsPending;
+            public DateTime ReadAgainAt = DateTime.MinValue;
+            public int ReadAgainTries;
+            // Excel has begun to close the workbook (the user can still cancel): this many more times it is looked up among the open
+            // workbooks before it is asked anything. 0 = it is not being closed.
+            public int ClosingChecks;
+            // It has been found among Excel's open workbooks (Application.Workbooks): when it no longer is, it was closed.
+            public bool Listed;
+            // The sheet-name rule is used in this workbook.
+            public bool NameRule;
+            // The sheet names (hidden ones too) the keys below were read for.
+            public string KeySignature;
+            public List<string> Keys = new List<string>();
+            // The names (all sheets, hidden ones too) in Excel's order that Keys belongs to.
+            public List<string> AllNames = new List<string>();
+            // True while the add-in changes the folders or the sheet order: no sync in between, of any window of the workbook.
+            public bool Busy;
+            // True while a sync of a window of this workbook is running (see SyncSheets).
+            public bool Syncing;
+            // Folders that keep their sheets in the folder's color: the sheets each had at the last look
+            // (a sheet that is new in the list is colored).
+            public Dictionary<string, HashSet<string>> SyncSeen = new Dictionary<string, HashSet<string>>();
+            // The sheet-name rule: the names the grouping was last checked for, and a
+            // flag for a sheet move the sync made itself (the workbook is then really changed).
+            public string RuleSignature;
+            public bool RuleChanged;
+            // the sync gave a tab color (a change of its own that is not the user's)
+            public bool SyncWrote;
+            // Just opened with the sheet-name rule: the sheets are put in order without making the workbook
+            // "changed" (opening it and closing it again must not ask "save changes?"), until the order holds.
+            public bool QuietRegroup;
+            // Sheets whose key could not be read: consecutive tries, and keys that were taken although partly guessed.
+            public int KeyMisses;
+            public bool KeysGuessed;
+        }
+
         private class Entry
         {
+            // Shared by the windows of the workbook; the members below it are short names for its own.
+            public BookState Book = new BookState();
+            public FolderModel Folders { get { return Book.Folders; } set { Book.Folders = value; } }
+            public string KeySignature { get { return Book.KeySignature; } set { Book.KeySignature = value; } }
+            public List<string> Keys { get { return Book.Keys; } set { Book.Keys = value; } }
+            public List<string> AllNames { get { return Book.AllNames; } set { Book.AllNames = value; } }
+            public bool Busy { get { return Book.Busy; } set { Book.Busy = value; } }
+            public bool Syncing { get { return Book.Syncing; } set { Book.Syncing = value; } }
+            public Dictionary<string, HashSet<string>> SyncSeen { get { return Book.SyncSeen; } set { Book.SyncSeen = value; } }
+            public string RuleSignature { get { return Book.RuleSignature; } set { Book.RuleSignature = value; } }
+            public bool RuleChanged { get { return Book.RuleChanged; } set { Book.RuleChanged = value; } }
+            public bool SyncWrote { get { return Book.SyncWrote; } set { Book.SyncWrote = value; } }
+            public bool QuietRegroup { get { return Book.QuietRegroup; } set { Book.QuietRegroup = value; } }
+            public int KeyMisses { get { return Book.KeyMisses; } set { Book.KeyMisses = value; } }
+            public bool KeysGuessed { get { return Book.KeysGuessed; } set { Book.KeysGuessed = value; } }
+            // How many syncs have ended since the pane was made.
+            public int SyncsDone;
             public CustomTaskPane Pane;
             public TabPaneControl Control;
             public Excel.Window Window;
@@ -41,37 +106,8 @@ namespace VerticalSheetTabs
             public int Failures;
             // how many times in a row the window was still there after the failures (see DropIfWindowGone)
             public int AliveRounds;
-            // The folder structure; written to the workbook when it is saved.
-            public FolderModel Folders = new FolderModel();
-            // The folder part of the workbook could not be read: it is not deleted when the workbook is saved.
-            public bool FoldersUnreadable;
             // The handle of the window (the key of the entry).
             public int Hwnd;
-            // The sheet names (hidden ones too) the keys below were read for.
-            public string KeySignature;
-            public List<string> Keys = new List<string>();
-            // The names (all sheets, hidden ones too) in Excel's order that Keys belongs to.
-            public List<string> AllNames = new List<string>();
-            // True while the add-in changes the folders or the sheet order: no sync in between.
-            public bool Busy;
-            // True while a sync of this window is running (see SyncSheets).
-            public bool Syncing;
-            // The sheet-name rule: the names the grouping was last checked for, and a
-            // flag for a sheet move the sync made itself (the workbook is then really changed).
-            // Folders that keep their sheets in the folder's color: the sheets each had at the last look
-            // (a sheet that is new in the list is colored).
-            public Dictionary<string, HashSet<string>> SyncSeen = new Dictionary<string, HashSet<string>>();
-            public string RuleSignature;
-            public bool RuleChanged;
-            // the sync gave a tab color (a change of its own that is not the user's), and how many syncs have ended since the pane was made
-            public bool SyncWrote;
-            public int SyncsDone;
-            // Just opened with the sheet-name rule: the sheets are put in order without making the workbook
-            // "changed" (opening it and closing it again must not ask "save changes?"), until the order holds.
-            public bool QuietRegroup;
-            // Sheets whose key could not be read: consecutive tries, and keys that were taken although partly guessed.
-            public int KeyMisses;
-            public bool KeysGuessed;
             // The last SelectSheets really changed the selection of Excel (and the focus may go to the sheet).
             public bool SelectionChanged;
             // The sheets seen last; written to the workbook when it is saved.
@@ -116,9 +152,12 @@ namespace VerticalSheetTabs
             _timer.Start();
         }
 
+        // The add-in has been shut down: an event or a timer that still comes must not touch Excel, or make a pane again.
+        private bool _closed;
+
         public void EnsurePane(Excel.Window window, Excel.Workbook workbook)
         {
-            if (window == null) return;
+            if (window == null || _closed) return;
             int hwnd = window.Hwnd;
             Entry existing;
             if (_entries.TryGetValue(hwnd, out existing))
@@ -141,10 +180,9 @@ namespace VerticalSheetTabs
             pane.Width = 150; // temporary; the real width is applied in InitializeWidth
 
             var entry = new Entry { Pane = pane, Control = control, Window = window, Workbook = workbook, Settings = settings };
-            entry.QuietRegroup = settings.NameRule;
             entry.Hwnd = hwnd;
-            entry.Folders = FolderStore.Load(workbook);
-            entry.FoldersUnreadable = entry.Folders.Unreadable;
+            entry.Book = FindBook(workbook) ?? LoadBook(workbook, settings);
+            if (!entry.Book.Listed) IsListed(entry); // (notes that it is)
             entry.History = HistoryStore.Load(workbook);
             _entries[hwnd] = entry;
 
@@ -209,7 +247,11 @@ namespace VerticalSheetTabs
             control.FolderCommandRequested += (command, folders) => FolderCommand(entry, command, folders);
             control.FolderColorRequested += (folders, choice) =>
             {
-                RefreshKeys(entry);
+                if (!RefreshKeys(entry))
+                {
+                    ShowMessage("フォルダの操作を完了できませんでした。");
+                    return;
+                }
                 foreach (string id in folders)
                 {
                     FolderNode f = entry.Folders.FindFolder(id);
@@ -238,6 +280,69 @@ namespace VerticalSheetTabs
             SyncSheets(entry);
             NotifyBadgeEvents();
         }
+
+        // The state of a workbook that already has a pane in another window, or null.
+        private BookState FindBook(Excel.Workbook workbook)
+        {
+            foreach (Entry e in _entries.Values)
+            {
+                try { if (e.Workbook.Equals(workbook)) return e.Book; }
+                catch (Exception) { }
+            }
+            return null;
+        }
+
+        private static BookState LoadBook(Excel.Workbook workbook, WorkbookSettings settings)
+        {
+            var book = new BookState { NameRule = settings.NameRule, QuietRegroup = settings.NameRule, SettingsPending = settings.BookUnread };
+            book.Folders = FolderStore.Load(workbook, out book.FoldersPending);
+            book.FoldersUnreadable = book.Folders.Unreadable;
+            return book;
+        }
+
+        // What Excel could not give when the pane was made is read again, at most once a second (at once with now: the user wants to
+        // change the folders, or the workbook is being saved). False while it is still not known.
+        private static bool EnsureBookRead(Entry entry, bool now)
+        {
+            BookState book = entry.Book;
+            if (!book.FoldersPending && !book.SettingsPending) return true;
+            if (!now && DateTime.UtcNow < book.ReadAgainAt) return false;
+            book.ReadAgainAt = DateTime.UtcNow.AddSeconds(1);
+            if (book.SettingsPending && entry.Settings.ReadBook(entry.Workbook))
+            {
+                entry.Settings.BookUnread = false;
+                book.SettingsPending = false;
+                book.NameRule = entry.Settings.NameRule;
+                book.QuietRegroup = book.NameRule;
+                book.RuleSignature = null;
+                book.KeySignature = null;
+                AddInLog.Info("the workbook's settings were read later");
+            }
+            if (book.FoldersPending)
+            {
+                bool failed;
+                FolderModel model = FolderStore.Load(entry.Workbook, out failed);
+                if (!failed)
+                {
+                    book.FoldersPending = false;
+                    book.Folders = model;
+                    book.FoldersUnreadable = model.Unreadable;
+                    book.KeySignature = null;
+                    book.SyncSeen.Clear();
+                    AddInLog.Info("the workbook's folders were read later");
+                }
+            }
+            if (!book.FoldersPending && !book.SettingsPending) return true;
+            // A workbook that never answers is treated as one without folders again, so that folders can be used in it at least while it is
+            // open. (FoldersUnreadable stays: the stored part is not deleted.)
+            if (++book.ReadAgainTries < MaxReadAgain) return false;
+            AddInLog.Warn("EnsureBookRead", "given up: folders " + book.FoldersPending + ", settings " + book.SettingsPending);
+            book.FoldersPending = false;
+            book.SettingsPending = false;
+            return true;
+        }
+
+        private const int MaxReadAgain = 100;
 
         // The events of the workbook (a cell changed, a sheet calculated or left) are only listened to while a badge is shown in some
         // window: every event costs Excel a call into the add-in, and a macro that writes cells makes thousands of them.
@@ -329,6 +434,7 @@ namespace VerticalSheetTabs
         // Opens the settings dialog for the active window's workbook.
         public void ShowSettings()
         {
+            if (_closed) return;
             Entry entry;
             Excel.Window active = _app.ActiveWindow;
             if (active == null || !_entries.TryGetValue(active.Hwnd, out entry)) return;
@@ -341,7 +447,7 @@ namespace VerticalSheetTabs
             bool nameRuleTurnedOn = false;
             bool accepted = false;
             BadgeKinds oldBadges = entry.Settings.Badges;
-            bool oldNameRule = entry.Settings.NameRule;
+            bool oldNameRule = entry.Book.NameRule;
             // The file may have been changed by another window or Excel since this window read it: the dialog starts with the
             // file's values (except the mode, which is this window's own state: the user may have closed the pane with x).
             TabMode windowMode = entry.Settings.Mode;
@@ -352,7 +458,7 @@ namespace VerticalSheetTabs
             bool tabsHidden = false;
             try { tabsHidden = !entry.Window.DisplayWorkbookTabs; }
             catch (Exception) { }
-            using (var form = new SettingsForm(tabsHidden, entry.Settings.Mode, entry.Settings.Side, entry.Settings.OutlineVisible, entry.Settings.OutlineLevel, entry.Settings.NameRule, entry.Settings.SelectStyle, entry.Settings.ActiveMarker, entry.Settings.Wobble, entry.Settings.WobbleAmp, entry.Settings.WobbleDur, entry.Settings.WobbleSound, entry.Settings.WobbleVolume, entry.Settings.WobbleSampleStyle, entry.Settings.Badges, entry.Settings.RowAnim, entry.Settings.DoneAnim, entry.Settings.CommentJump, entry.Settings.Wallpaper, entry.Settings.RowTransparency, entry.Settings.TextOutline, entry.Settings.InitialWidthMode, entry.Settings.InitialWidthChars, entry.Settings.InitialWidthPx, entry.Settings.RowLayout))
+            using (var form = new SettingsForm(tabsHidden, entry.Settings.Mode, entry.Settings.Side, entry.Settings.OutlineVisible, entry.Settings.OutlineLevel, entry.Book.NameRule, entry.Settings.SelectStyle, entry.Settings.ActiveMarker, entry.Settings.Wobble, entry.Settings.WobbleAmp, entry.Settings.WobbleDur, entry.Settings.WobbleSound, entry.Settings.WobbleVolume, entry.Settings.WobbleSampleStyle, entry.Settings.Badges, entry.Settings.RowAnim, entry.Settings.DoneAnim, entry.Settings.CommentJump, entry.Settings.Wallpaper, entry.Settings.RowTransparency, entry.Settings.TextOutline, entry.Settings.InitialWidthMode, entry.Settings.InitialWidthChars, entry.Settings.InitialWidthPx, entry.Settings.RowLayout))
             {
                 // (when the dialog is cancelled the pane still takes what was read from the file: the settings and the pane agree)
                 accepted = form.ShowDialog(new ExcelWindowOwner(_app.Hwnd)) == System.Windows.Forms.DialogResult.OK;
@@ -367,8 +473,9 @@ namespace VerticalSheetTabs
                     entry.Settings.InitialWidthPx = form.InitialWidthPx;
                     entry.Settings.OutlineVisible = form.OutlineVisible;
                     entry.Settings.OutlineLevel = form.OutlineLevel;
-                    nameRuleTurnedOn = !entry.Settings.NameRule && form.NameRule;
-                    entry.Settings.NameRule = form.NameRule;
+                    nameRuleTurnedOn = !entry.Book.NameRule && form.NameRule;
+                    if (entry.Book.NameRule != form.NameRule) entry.Book.SettingsPending = false; // (the user's choice counts, whatever is stored)
+                    entry.Book.NameRule = form.NameRule;
                     entry.Settings.SelectStyle = form.SelectStyle;
                     entry.Settings.ActiveMarker = form.ActiveMarker;
                     entry.Settings.Badges = form.Badges;
@@ -390,7 +497,7 @@ namespace VerticalSheetTabs
             if (accepted)
             {
                 PcSettings.Update(before, PcSettings.ToValues(entry.Settings));
-                if (entry.Settings.NameRule != oldNameRule) MarkChanged(entry);
+                if (entry.Book.NameRule != oldNameRule) MarkChanged(entry);
             }
             try
             {
@@ -462,8 +569,9 @@ namespace VerticalSheetTabs
                 entry.Initialized = true;
                 VerifyWidth(entry, contentPx, 0);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("InitializeWidth", ex);
                 // The pane may have been closed meanwhile.
             }
             finally
@@ -495,8 +603,9 @@ namespace VerticalSheetTabs
                         VerifyWidth(entry, contentPx, attempt + 1);
                     }
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
+                    AddInLog.Error("VerifyWidth", ex);
                     // The pane was closed meanwhile.
                 }
             };
@@ -513,13 +622,17 @@ namespace VerticalSheetTabs
                 {
                     // sheets added without the sync having seen them get their id now, so that the file
                     // has the ids and opening it does not have to give them (and change the workbook)
+                    // (when the sheets cannot be read now, the folders are saved as they were known)
+                    EnsureBookRead(entry, true);
                     if (entry.Folders.HasFolders) RefreshKeys(entry);
                     // (once folders have been written over the part that could not be read, it is no longer there to keep)
-                    if (FolderStore.Save(entry.Workbook, entry.Folders, entry.FoldersUnreadable && !entry.Folders.HasFolders) && entry.Folders.HasFolders)
-                        entry.FoldersUnreadable = false;
+                    if (entry.Book.FoldersPending) AddInLog.Warn("SaveSettings", "the folders were never read: the stored ones stay");
+                    else if (FolderStore.Save(entry.Workbook, entry.Folders, entry.Book.FoldersUnreadable && !entry.Folders.HasFolders) && entry.Folders.HasFolders)
+                        entry.Book.FoldersUnreadable = false;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
+                    AddInLog.Error("SaveSettings", ex);
                 }
                 HistoryStore.Save(entry.Workbook, entry.History);
                 try
@@ -529,7 +642,8 @@ namespace VerticalSheetTabs
                     {
                         entry.Settings.WidthDip = (int)Math.Round(entry.Control.Width * 96.0 / DpiHelper.GetDpi(entry.Control.Handle));
                     }
-                    entry.Settings.Save(workbook);
+                    entry.Settings.NameRule = entry.Book.NameRule;
+                    if (!entry.Book.SettingsPending) entry.Settings.Save(workbook);
                 }
                 catch (Exception)
                 {
@@ -543,6 +657,7 @@ namespace VerticalSheetTabs
         // window that was opened without being activated).
         public void EnsureAllPanes()
         {
+            if (_closed) return;
             foreach (Excel.Workbook wb in _app.Workbooks)
             {
                 try
@@ -554,8 +669,9 @@ namespace VerticalSheetTabs
                             if (!w.Visible) continue; // (a hidden window gets its pane when it is shown)
                             EnsurePane(w, wb);
                         }
-                        catch (Exception)
+                        catch (Exception ex)
                         {
+                            AddInLog.Error("EnsurePane", ex);
                             // A hidden window, or one that is closing.
                         }
                     }
@@ -570,7 +686,9 @@ namespace VerticalSheetTabs
         // The add-in is going away: remove the panes (Excel's own tab bar is never touched).
         public void Shutdown()
         {
+            _closed = true;
             _timer.Stop();
+            _timer.Dispose();
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
                 try
@@ -583,6 +701,7 @@ namespace VerticalSheetTabs
                 }
             }
             _entries.Clear();
+            WobbleSounds.Shutdown();
         }
 
         // Reading every sheet's name, visibility and tab color costs several COM calls per sheet, so
@@ -590,6 +709,7 @@ namespace VerticalSheetTabs
         // measured cost of one pass (at most about 1/8 of the time is spent here), between 0.3 and 3 s.
         public void SyncAll()
         {
+            if (_closed) return;
             var watch = System.Diagnostics.Stopwatch.StartNew();
             SyncEntries();
             watch.Stop();
@@ -621,10 +741,88 @@ namespace VerticalSheetTabs
 
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
-                AllowPaneInput(entry);
-                CheckHorizontalTabs(entry);
-                if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; } // (the dialog check above holds for this tick)
-                else if (++entry.Failures > 20) DropIfWindowGone(entry); // about 6 seconds without an answer
+                SyncEntry(entry);
+            }
+        }
+
+        // One window's sync, by the timer or an event (the caller has found no dialog of Excel open).
+        private void SyncEntry(Entry entry)
+        {
+            if (!MayAsk(entry)) return;
+            AllowPaneInput(entry);
+            CheckHorizontalTabs(entry);
+            if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; }
+            else if (IsListed(entry) == false || HasWindow(entry) == false) PurgeEntry(entry); // (closed without an event: Application.EnableEvents was off)
+            else if (++entry.Failures > 20) DropIfWindowGone(entry); // about 6 seconds without an answer
+        }
+
+        // Excel is about to close this workbook. It may still ask "save changes?" and the user may cancel, so the panes stay for now.
+        public void NoteClosing(Excel.Workbook workbook)
+        {
+            if (_closed) return;
+            BookState book = FindBook(workbook);
+            if (book != null) book.ClosingChecks = 10;
+        }
+
+        // Before anything of the window or its workbook is asked: a window that is gone, or a workbook that has been closed, loses its pane
+        // at once, without a call into the closed object. False: do not ask now.
+        private bool MayAsk(Entry entry)
+        {
+            // One of several windows of a workbook was closed, or the workbook with its window: no event tells, but the window is destroyed.
+            if (entry.Hwnd != 0 && !IsWindow(new IntPtr(entry.Hwnd)))
+            {
+                PurgeEntry(entry);
+                return false;
+            }
+            if (entry.Book.ClosingChecks == 0) return true;
+            // (Excel keeps the window when its last workbook is closed: only the list of the workbooks tells)
+            bool? listed = IsListed(entry);
+            if (listed == true)
+            {
+                entry.Book.ClosingChecks--; // still there: the close was cancelled, or has not been done yet
+                return true;
+            }
+            if (listed == false) PurgeEntry(entry);
+            return false;
+        }
+
+        // Whether the window is among Excel's windows (hidden ones too); null when that cannot be told: Excel is busy, or gives an empty list
+        // (it does so, with workbooks open, while Excel itself is not visible).
+        private bool? HasWindow(Entry entry)
+        {
+            try
+            {
+                bool any = false;
+                foreach (Excel.Window w in _app.Windows)
+                {
+                    if (w.Hwnd == entry.Hwnd) return true;
+                    any = true;
+                }
+                return any ? false : (bool?)null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        // Whether the workbook is among the open ones; null when that cannot be told (Excel is busy, or the workbook never was in the list).
+        // Only Excel's own list is asked, never the workbook.
+        private bool? IsListed(Entry entry)
+        {
+            try
+            {
+                foreach (Excel.Workbook wb in _app.Workbooks)
+                {
+                    if (!wb.Equals(entry.Workbook)) continue;
+                    entry.Book.Listed = true;
+                    return true;
+                }
+                return entry.Book.Listed ? false : (bool?)null;
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
 
@@ -632,6 +830,7 @@ namespace VerticalSheetTabs
         // timer syncs them as always.
         public void SyncSheetOf(object sheet)
         {
+            if (_closed) return;
             string book = null;
             try
             {
@@ -652,14 +851,12 @@ namespace VerticalSheetTabs
             if (ExcelMainWindowDisabled(null)) return;
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
+                if (!MayAsk(entry)) continue;
                 string name;
                 try { name = entry.Workbook.Name; }
                 catch (Exception) { continue; } // (the timer looks after a window that is gone)
                 if (name != book) continue;
-                AllowPaneInput(entry);
-                CheckHorizontalTabs(entry);
-                if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; }
-                else if (++entry.Failures > 20) DropIfWindowGone(entry);
+                SyncEntry(entry);
             }
         }
 
@@ -765,6 +962,7 @@ namespace VerticalSheetTabs
         {
             try
             {
+                EnsureBookRead(entry, false);
                 var names = new List<string>();
                 var colors = new Dictionary<string, int>();
                 var allNames = new List<string>();
@@ -814,12 +1012,32 @@ namespace VerticalSheetTabs
                 UpdateBadges(entry, names, active, activeProtected);
                 return true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("sync", ex);
                 // Excel is busy (e.g. a cell is being edited) or the window is closing.
                 // The next timer tick will retry.
                 return false;
             }
+        }
+
+        // As long as this many syncs one after the other cannot read a sheet, no folder loses a sheet over it; a sheet that cannot be read for
+        // so long never will be, and the folders have to follow the workbook again.
+        private const int MaxLosingMisses = 100;
+
+        // The keys of all sheets (names: theirs, in the same order). A sheet that could not be read keeps the key it is known by. loses:
+        // some sheet still could not be read, and with these keys a folder would lose a sheet - which may be that very one.
+        private static List<string> ReadKeys(Entry entry, List<string> names, bool keepSaved, out bool complete, out bool loses)
+        {
+            HashSet<int> unread;
+            List<string> keys = FolderStore.SheetKeys(entry.Workbook, true, keepSaved, out complete, out unread);
+            loses = false;
+            if (unread.Count == 0) return keys;
+            FolderModel.FillUnreadKeys(keys, names, unread, entry.Keys, entry.AllNames);
+            if (unread.Count == 0) complete = !keys.Any(k => k.StartsWith(FolderModel.GuessPrefix, StringComparison.Ordinal));
+            // (with the sheet-name rule the names tell the folders of the sheets, not the keys)
+            else loses = !RuleOn(entry) && entry.Folders.WouldLoseMembers(keys);
+            return keys;
         }
 
         // The rows of the vertical list when the workbook has folders; null = one row per visible sheet.
@@ -842,11 +1060,12 @@ namespace VerticalSheetTabs
             if (signature != entry.KeySignature || entry.Keys.Count != allNames.Count)
             {
                 bool complete;
-                List<string> keys = FolderStore.SheetKeys(entry.Workbook, true, true, out complete);
+                bool loses;
+                List<string> keys = ReadKeys(entry, allNames, true, out complete, out loses);
                 entry.TickKeys = keys;
                 entry.TickKeysComplete = complete;
                 entry.TickSignature = signature;
-                if (!complete && ++entry.KeyMisses < 3)
+                if (!complete && (++entry.KeyMisses < 3 || (loses && entry.KeyMisses < MaxLosingMisses)))
                 {
                     // A sheet could not be read (Excel is busy): a guessed key would take the sheet out of its
                     // folder and, back with its real key, make it look new (and colored by a folder that keeps
@@ -856,6 +1075,7 @@ namespace VerticalSheetTabs
                 }
                 else
                 {
+                    if (loses) AddInLog.Warn("BuildRows", "sheets that stay unreadable leave their folders");
                     entry.KeyMisses = 0;
                     bool guessed = entry.KeysGuessed;
                     entry.KeysGuessed = !complete;
@@ -1602,23 +1822,39 @@ namespace VerticalSheetTabs
 
         // ---- folder commands ----
 
-        // Reads the sheets of the workbook now, gives them ids and brings the model in line with them.
-        private static void RefreshKeys(Entry entry)
+        // Reads the sheets of the workbook now, gives them ids and brings the model in line with them. False (and the model stays as it
+        // is) when the folders are not known yet, or a sheet could not be read and a folder would lose a sheet over it.
+        private static bool RefreshKeys(Entry entry)
         {
+            if (!EnsureBookRead(entry, true)) return false;
             List<string> names = ReadNames(entry);
             if (RuleOn(entry) && EnforceNameGrouping(entry, names, false)) names = ReadNames(entry);
-            entry.Keys = FolderStore.SheetKeys(entry.Workbook, true);
+            bool complete, loses;
+            List<string> keys = ReadKeys(entry, names, false, out complete, out loses);
+            if (loses)
+            {
+                AddInLog.Warn("RefreshKeys", "a sheet could not be read: the folders stay as they are");
+                return false;
+            }
+            entry.Keys = keys;
             entry.AllNames = names;
             entry.KeySignature = string.Join("|", names);
             if (RuleOn(entry)) entry.Folders = NameRule.BuildModel(names, entry.Keys, entry.Folders);
             else entry.Folders.Reconcile(entry.Keys);
+            return true;
+        }
+
+        // Before a change of the folders: without the sheets nothing is changed (the caller tells the user that it could not be done).
+        private static void RequireKeys(Entry entry)
+        {
+            if (!RefreshKeys(entry)) throw new InvalidOperationException("The sheets could not be read.");
         }
 
         // ---- the sheet-name rule ----
 
         private static bool RuleOn(Entry entry)
         {
-            return entry.Settings != null && entry.Settings.NameRule;
+            return entry.Book.NameRule;
         }
 
         private static List<string> ReadNames(Entry entry)
@@ -1788,15 +2024,15 @@ namespace VerticalSheetTabs
             entry.Busy = true;
             try
             {
-                entry.Settings.NameRule = false; // the model as it is, not as the (still plain) names describe it
-                RefreshKeys(entry);
-                entry.Settings.NameRule = true;
+                entry.Book.NameRule = false; // the model as it is, not as the (still plain) names describe it
+                RequireKeys(entry);
+                entry.Book.NameRule = true;
                 if (entry.Folders.HasFolders)
                 {
                     string problem = ApplyNamesFromModel(entry);
                     if (problem != null)
                     {
-                        entry.Settings.NameRule = false;
+                        entry.Book.NameRule = false;
                         ShowMessage("シート名のルールを使えません。\r\n" + problem);
                         return;
                     }
@@ -1805,7 +2041,7 @@ namespace VerticalSheetTabs
             }
             catch (Exception)
             {
-                entry.Settings.NameRule = false;
+                entry.Book.NameRule = false;
                 ShowMessage("シート名のルールを使えません。");
             }
             finally
@@ -1868,8 +2104,9 @@ namespace VerticalSheetTabs
                     current.Insert(i, desired[i]);
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("ブックの構造が保護されているため、シートを移動できません。");
             }
             finally
@@ -1888,7 +2125,7 @@ namespace VerticalSheetTabs
             entry.Busy = true;
             try
             {
-                RefreshKeys(entry);
+                RequireKeys(entry);
                 // the selection and the active sheet are followed by their keys: the sheets may get new names with their folders
                 List<string> selectedKeys = selectedNames == null ? null : KeysOf(entry, selectedNames);
                 string activeKey = activeName == null ? null : KeyOf(entry, activeName);
@@ -1943,8 +2180,9 @@ namespace VerticalSheetTabs
                 if (activateKey != null && activeName != null) SelectSheets(entry, selectedNames, activeName);
                 MarkChanged(entry);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("フォルダの操作を完了できませんでした。");
             }
             finally
@@ -2019,7 +2257,7 @@ namespace VerticalSheetTabs
             try
             {
                 entry.Window.Activate();
-                RefreshKeys(entry);
+                RequireKeys(entry);
                 var oldKeys = new List<string>(entry.Keys);
 
                 // the sources in Excel's order
@@ -2048,7 +2286,7 @@ namespace VerticalSheetTabs
                 CopySheetsTo(entry, sourceNames, anchorKey == null ? null : entry.AllNames[oldKeys.IndexOf(anchorKey)]);
                 if (RuleOn(entry) && folders.Count == 0) NameCopiesForDrop(entry, namesBefore, into);
 
-                RefreshKeys(entry);
+                if (!RefreshKeys(entry)) { entry.KeySignature = null; return; } // (the sync takes the copies in where Excel put them)
                 var copies = entry.Keys.Where(k => !oldKeys.Contains(k)).ToList();
                 if (copies.Count != sources.Count) { entry.KeySignature = null; return; }
 
@@ -2105,8 +2343,9 @@ namespace VerticalSheetTabs
                 }
                 entry.KeySignature = null;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("シートをコピーできませんでした。");
             }
             finally
@@ -2210,7 +2449,7 @@ namespace VerticalSheetTabs
         {
             try
             {
-                RefreshKeys(entry);
+                RequireKeys(entry);
                 if (command == "deselect")
                 {
                     DeselectFolderSheets(entry, folderIds);
@@ -2268,8 +2507,9 @@ namespace VerticalSheetTabs
                     case "hide": RunExcelCommand(entry, "SheetHide"); break;
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("フォルダ内のシートの操作を完了できませんでした。");
             }
             SyncSheets(entry);
@@ -2426,7 +2666,7 @@ namespace VerticalSheetTabs
             bool alerts = true;
             try
             {
-                RefreshKeys(entry);
+                RequireKeys(entry);
                 var doomed = new HashSet<string>(KeysOf(entry, sheetNames));
                 foreach (string k in entry.Folders.SheetsOfFolders(folderIds)) doomed.Add(k);
 
@@ -2458,8 +2698,9 @@ namespace VerticalSheetTabs
                 entry.Folders.RemoveSheets(doomed);
                 entry.Folders.Nodes.RemoveAll(n => n.IsFolder && folderIds.Contains(n.FolderId));
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("シートを削除できませんでした。");
             }
             finally
@@ -3043,9 +3284,8 @@ namespace VerticalSheetTabs
                 FolderNode folder = null;
                 string activeKey = null;
                 List<string> keysBefore = null;
-                if (entry.Folders.HasFolders)
+                if (entry.Folders.HasFolders && RefreshKeys(entry))
                 {
-                    RefreshKeys(entry);
                     activeKey = KeyOf(entry, CurrentActive(entry));
                     folder = activeKey == null ? null : entry.Folders.FolderOf(activeKey);
                     keysBefore = new List<string>(entry.Keys);
@@ -3072,8 +3312,7 @@ namespace VerticalSheetTabs
                         }
                         else
                         {
-                            RefreshKeys(entry);
-                            List<string> newKeys = entry.Keys.Where(k => !keysBefore.Contains(k)).ToList();
+                            List<string> newKeys = RefreshKeys(entry) ? entry.Keys.Where(k => !keysBefore.Contains(k)).ToList() : new List<string>();
                             if (newKeys.Count > 0) entry.Folders.Move(newKeys, new string[0], folder.FolderId, activeKey, null);
                         }
                     }
@@ -3104,10 +3343,9 @@ namespace VerticalSheetTabs
                 entry.Window.Activate();
                 string activeKey = null;
                 bool selectionHidden = false;
-                if (entry.Folders.HasFolders)
+                if (entry.Folders.HasFolders && RefreshKeys(entry))
                 {
                     // the folder of the active sheet, looked up before the new sheet exists
-                    RefreshKeys(entry);
                     activeKey = KeyOf(entry, CurrentActive(entry));
                     // every selected sheet is in a closed folder: the list shows no selection at all
                     List<string> selectedKeys = KeysOf(entry, CurrentSelection(entry));
@@ -3147,8 +3385,7 @@ namespace VerticalSheetTabs
                 {
                     // Excel puts the sheet after the active one; behind the last sheet of a folder the
                     // sheet would be outside it, so it is taken into the folder here
-                    RefreshKeys(entry);
-                    string added = entry.Keys.FirstOrDefault(k => !before.Contains(k));
+                    string added = RefreshKeys(entry) ? entry.Keys.FirstOrDefault(k => !before.Contains(k)) : null;
                     if (added != null && entry.Folders.FolderOf(added) == null)
                     {
                         string anchor = null;
@@ -3164,8 +3401,9 @@ namespace VerticalSheetTabs
                     entry.KeySignature = null;
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("ブックの構造が保護されているため、シートを追加できません。");
             }
             finally
@@ -3224,8 +3462,9 @@ namespace VerticalSheetTabs
                     if (copy) ch.Copy(before, after); else ch.Move(before, after);
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AddInLog.Error("operation", ex);
                 ShowMessage("ブックの構造が保護されているため、シートを移動またはコピーできません。");
             }
         }

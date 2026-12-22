@@ -9,13 +9,22 @@ participant "ThisAddIn" as T
 participant "PaneManager" as P
 participant "ペイン\n(CustomTaskPanes)" as Pane
 
-== ウィンドウ・ブックを閉じる (イベントはなく、同期で気づく) ==
+== ウィンドウ・ブックを閉じる ==
 U -> XL : ブックを閉じる (保存確認のキャンセルもありうる)
+XL -> T : WorkbookBeforeClose(wb) (ウィンドウだけを閉じたときは、来ない)
+T -> P : NoteClosing(wb) (このあとの10回の同期は、一覧で確かめる)
 note right of P : 閉じる直前には、管理情報を消さない\n(キャンセルされてもペインが残るように)
 loop 同期の Tick
-  P -> P : SyncEntries
-  P -> XL : シートを読む
-  alt 答えがない (ウィンドウ・ブックがない、Excelが忙しい)
+  P -> P : SyncEntries → MayAsk (閉じたものには、問い合わせない)
+  alt ウィンドウハンドルが壊れている、または、閉じ始めたブックが Application.Workbooks に無い
+    P -> P : PurgeEntry (すぐ片づける)
+    P -> Pane : Remove(entry.Pane)
+  else 開いている (キャンセルされたときも、ここ)
+    P -> XL : シートを読む
+  end
+  alt 答えがなく、一覧にブックが無い (イベントが来なかった)
+    P -> P : PurgeEntry
+  else 答えがない (Excelが忙しいなど、閉じたか分からない)
     P -> P : entry.Failures++
     alt 20回続けて失敗 (約6秒)
       P -> P : DropIfWindowGone
@@ -26,7 +35,7 @@ loop 同期の Tick
         P -> P : NotifyBadgeEvents (バッジを使うウィンドウがなければ、購読を外す)
       else ウィンドウが残っている
         P -> P : Failures = 0、AliveRounds++\n(未保存のフォルダ操作や × の状態を失わないため、管理情報は残す)
-        opt AliveRounds が 10 に達した (最後のブックを閉じてもウィンドウは残る)
+        opt AliveRounds が 10 に達した
           P -> P : PurgeEntry
         end
       end
@@ -59,13 +68,16 @@ end
 == アドインの停止 (ユーザーが無効にした、または Excelの終了) ==
 U -> XL : アドインを無効にする / Excelを終了する
 XL -> T : Shutdown
+T -> XL : WindowActivate / SheetActivate / WorkbookBeforeSave / WorkbookBeforeClose の購読を外す
 T -> P : BadgeEventsWanted = null
 T -> XL : SheetChange / SheetCalculate / SheetDeactivate の購読を外す
 T -> P : Shutdown()
-P -> P : タイマーを止める
+P -> P : _closed = true (あとから来たイベントやタイマーは、何もしない)
+P -> P : タイマーを止めて、解放する
 loop すべての entry
   P -> Pane : Remove(entry.Pane)
 end
 P -> P : _entries.Clear()
+P -> P : WobbleSounds.Shutdown() (鳴っている効果音を止めて、閉じる)
 note right of XL : 横タブには触れない (アドインは、横タブの表示を変えない)
 @enduml
