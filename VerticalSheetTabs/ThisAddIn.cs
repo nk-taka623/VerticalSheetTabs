@@ -38,11 +38,12 @@ namespace VerticalSheetTabs
                 _panes = new PaneManager(this.CustomTaskPanes, this.Application);
 
                 this.Application.WindowActivate += Application_WindowActivate;
-                this.Application.SheetActivate += sh => Guard(() => _panes.SyncSheetOf(sh));
+                this.Application.SheetActivate += Application_SheetActivate;
                 // the badges of the rows (errors, notes): the sheet is looked at again when it has been changed or calculated, or left;
                 // the events are listened to only while some window shows a badge
                 _panes.BadgeEventsWanted = SetBadgeEvents;
                 this.Application.WorkbookBeforeSave += Application_WorkbookBeforeSave;
+                this.Application.WorkbookBeforeClose += Application_WorkbookBeforeClose;
 
                 _panes.EnsureAllPanes();
             });
@@ -87,7 +88,13 @@ namespace VerticalSheetTabs
         // Excel is given back, so that no workbook is left without tabs.
         private void ThisAddIn_Shutdown(object sender, System.EventArgs e)
         {
-            Guard(() => { if (_panes != null) { _panes.BadgeEventsWanted = null; SetBadgeEvents(false); _panes.Shutdown(); } });
+            // Excel's events first: none may come to panes that are gone. Each step is taken whatever happens to the others.
+            Guard(() => this.Application.WindowActivate -= Application_WindowActivate);
+            Guard(() => this.Application.SheetActivate -= Application_SheetActivate);
+            Guard(() => this.Application.WorkbookBeforeSave -= Application_WorkbookBeforeSave);
+            Guard(() => this.Application.WorkbookBeforeClose -= Application_WorkbookBeforeClose);
+            Guard(() => { if (_panes != null) _panes.BadgeEventsWanted = null; SetBadgeEvents(false); });
+            Guard(() => { if (_panes != null) _panes.Shutdown(); });
             AddInLog.Info("end");
         }
 
@@ -99,6 +106,16 @@ namespace VerticalSheetTabs
         private void Application_WindowActivate(Excel.Workbook wb, Excel.Window wn)
         {
             Guard(() => _panes.EnsurePane(wn, wb));
+        }
+
+        private void Application_SheetActivate(object sh)
+        {
+            Guard(() => _panes.SyncSheetOf(sh));
+        }
+
+        private void Application_WorkbookBeforeClose(Excel.Workbook wb, ref bool cancel)
+        {
+            Guard(() => _panes.NoteClosing(wb));
         }
 
         private void Application_WorkbookBeforeSave(Excel.Workbook wb, bool saveAsUi, ref bool cancel)

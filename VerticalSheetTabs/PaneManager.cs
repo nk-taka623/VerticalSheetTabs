@@ -27,6 +27,11 @@ namespace VerticalSheetTabs
             public bool SettingsPending;
             public DateTime ReadAgainAt = DateTime.MinValue;
             public int ReadAgainTries;
+            // Excel has begun to close the workbook (the user can still cancel): this many more times it is looked up among the open
+            // workbooks before it is asked anything. 0 = it is not being closed.
+            public int ClosingChecks;
+            // It has been found among Excel's open workbooks (Application.Workbooks): when it no longer is, it was closed.
+            public bool Listed;
             // The sheet-name rule is used in this workbook.
             public bool NameRule;
             // The sheet names (hidden ones too) the keys below were read for.
@@ -147,9 +152,12 @@ namespace VerticalSheetTabs
             _timer.Start();
         }
 
+        // The add-in has been shut down: an event or a timer that still comes must not touch Excel, or make a pane again.
+        private bool _closed;
+
         public void EnsurePane(Excel.Window window, Excel.Workbook workbook)
         {
-            if (window == null) return;
+            if (window == null || _closed) return;
             int hwnd = window.Hwnd;
             Entry existing;
             if (_entries.TryGetValue(hwnd, out existing))
@@ -174,6 +182,7 @@ namespace VerticalSheetTabs
             var entry = new Entry { Pane = pane, Control = control, Window = window, Workbook = workbook, Settings = settings };
             entry.Hwnd = hwnd;
             entry.Book = FindBook(workbook) ?? LoadBook(workbook, settings);
+            if (!entry.Book.Listed) IsListed(entry); // (notes that it is)
             entry.History = HistoryStore.Load(workbook);
             _entries[hwnd] = entry;
 
@@ -425,6 +434,7 @@ namespace VerticalSheetTabs
         // Opens the settings dialog for the active window's workbook.
         public void ShowSettings()
         {
+            if (_closed) return;
             Entry entry;
             Excel.Window active = _app.ActiveWindow;
             if (active == null || !_entries.TryGetValue(active.Hwnd, out entry)) return;
@@ -647,6 +657,7 @@ namespace VerticalSheetTabs
         // window that was opened without being activated).
         public void EnsureAllPanes()
         {
+            if (_closed) return;
             foreach (Excel.Workbook wb in _app.Workbooks)
             {
                 try
@@ -675,7 +686,9 @@ namespace VerticalSheetTabs
         // The add-in is going away: remove the panes (Excel's own tab bar is never touched).
         public void Shutdown()
         {
+            _closed = true;
             _timer.Stop();
+            _timer.Dispose();
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
                 try
@@ -688,6 +701,7 @@ namespace VerticalSheetTabs
                 }
             }
             _entries.Clear();
+            WobbleSounds.Shutdown();
         }
 
         // Reading every sheet's name, visibility and tab color costs several COM calls per sheet, so
@@ -695,6 +709,7 @@ namespace VerticalSheetTabs
         // measured cost of one pass (at most about 1/8 of the time is spent here), between 0.3 and 3 s.
         public void SyncAll()
         {
+            if (_closed) return;
             var watch = System.Diagnostics.Stopwatch.StartNew();
             SyncEntries();
             watch.Stop();
@@ -726,10 +741,88 @@ namespace VerticalSheetTabs
 
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
-                AllowPaneInput(entry);
-                CheckHorizontalTabs(entry);
-                if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; } // (the dialog check above holds for this tick)
-                else if (++entry.Failures > 20) DropIfWindowGone(entry); // about 6 seconds without an answer
+                SyncEntry(entry);
+            }
+        }
+
+        // One window's sync, by the timer or an event (the caller has found no dialog of Excel open).
+        private void SyncEntry(Entry entry)
+        {
+            if (!MayAsk(entry)) return;
+            AllowPaneInput(entry);
+            CheckHorizontalTabs(entry);
+            if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; }
+            else if (IsListed(entry) == false || HasWindow(entry) == false) PurgeEntry(entry); // (closed without an event: Application.EnableEvents was off)
+            else if (++entry.Failures > 20) DropIfWindowGone(entry); // about 6 seconds without an answer
+        }
+
+        // Excel is about to close this workbook. It may still ask "save changes?" and the user may cancel, so the panes stay for now.
+        public void NoteClosing(Excel.Workbook workbook)
+        {
+            if (_closed) return;
+            BookState book = FindBook(workbook);
+            if (book != null) book.ClosingChecks = 10;
+        }
+
+        // Before anything of the window or its workbook is asked: a window that is gone, or a workbook that has been closed, loses its pane
+        // at once, without a call into the closed object. False: do not ask now.
+        private bool MayAsk(Entry entry)
+        {
+            // One of several windows of a workbook was closed, or the workbook with its window: no event tells, but the window is destroyed.
+            if (entry.Hwnd != 0 && !IsWindow(new IntPtr(entry.Hwnd)))
+            {
+                PurgeEntry(entry);
+                return false;
+            }
+            if (entry.Book.ClosingChecks == 0) return true;
+            // (Excel keeps the window when its last workbook is closed: only the list of the workbooks tells)
+            bool? listed = IsListed(entry);
+            if (listed == true)
+            {
+                entry.Book.ClosingChecks--; // still there: the close was cancelled, or has not been done yet
+                return true;
+            }
+            if (listed == false) PurgeEntry(entry);
+            return false;
+        }
+
+        // Whether the window is among Excel's windows (hidden ones too); null when that cannot be told: Excel is busy, or gives an empty list
+        // (it does so, with workbooks open, while Excel itself is not visible).
+        private bool? HasWindow(Entry entry)
+        {
+            try
+            {
+                bool any = false;
+                foreach (Excel.Window w in _app.Windows)
+                {
+                    if (w.Hwnd == entry.Hwnd) return true;
+                    any = true;
+                }
+                return any ? false : (bool?)null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        // Whether the workbook is among the open ones; null when that cannot be told (Excel is busy, or the workbook never was in the list).
+        // Only Excel's own list is asked, never the workbook.
+        private bool? IsListed(Entry entry)
+        {
+            try
+            {
+                foreach (Excel.Workbook wb in _app.Workbooks)
+                {
+                    if (!wb.Equals(entry.Workbook)) continue;
+                    entry.Book.Listed = true;
+                    return true;
+                }
+                return entry.Book.Listed ? false : (bool?)null;
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
 
@@ -737,6 +830,7 @@ namespace VerticalSheetTabs
         // timer syncs them as always.
         public void SyncSheetOf(object sheet)
         {
+            if (_closed) return;
             string book = null;
             try
             {
@@ -757,14 +851,12 @@ namespace VerticalSheetTabs
             if (ExcelMainWindowDisabled(null)) return;
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
+                if (!MayAsk(entry)) continue;
                 string name;
                 try { name = entry.Workbook.Name; }
                 catch (Exception) { continue; } // (the timer looks after a window that is gone)
                 if (name != book) continue;
-                AllowPaneInput(entry);
-                CheckHorizontalTabs(entry);
-                if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; }
-                else if (++entry.Failures > 20) DropIfWindowGone(entry);
+                SyncEntry(entry);
             }
         }
 
