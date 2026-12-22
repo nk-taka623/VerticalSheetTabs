@@ -4980,6 +4980,8 @@ namespace VerticalSheetTabs
                 EndDoneAnim();
                 if (_dnTimer != null) _dnTimer.Dispose();
                 if (_longPress != null) _longPress.Dispose();
+                if (_canTimer != null) _canTimer.Dispose();
+                if (_copiedTimer != null) _copiedTimer.Dispose();
                 DisposeWallpaper();
                 _tip.Dispose();
             }
