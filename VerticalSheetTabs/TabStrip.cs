@@ -1125,9 +1125,74 @@ namespace VerticalSheetTabs
 
         // ---- drawing ----
 
+        // An exception that leaves OnPaint makes WinForms draw a red cross in the control from then on, and never call OnPaint again. So
+        // none does: what failed is left out, what may have caused it (the font, the kept pictures, the motions) is made anew, and the
+        // tabs are drawn again a moment later.
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
+            _paintTrouble = false;
+            try
+            {
+                PaintAll(e.Graphics);
+            }
+            catch (Exception ex)
+            {
+                AddInLog.Error("OnPaint", ex);
+                _paintTrouble = true;
+            }
+            if (!_paintTrouble) { _paintFailures = 0; return; }
+            try { AfterPaintTrouble(); }
+            catch (Exception ex) { AddInLog.Error("AfterPaintTrouble", ex); }
+        }
+
+        private bool _paintTrouble;
+        private int _paintFailures; // paints in a row that failed
+        private System.Windows.Forms.Timer _repaintTimer;
+
+        private void AfterPaintTrouble()
+        {
+            _defer = null;
+            _transforming = false;
+            if (_font != null) { _font.Dispose(); _font = null; }
+            DropWallpaperCache();
+            StopWobble();
+            EndRowAnim();
+            EndDoneAnim();
+            _paintFailures++;
+            if (_repaintTimer == null)
+            {
+                _repaintTimer = new System.Windows.Forms.Timer();
+                _repaintTimer.Tick += (s, e) => { _repaintTimer.Stop(); Invalidate(); };
+            }
+            _repaintTimer.Interval = Math.Min(2000, 200 * _paintFailures); // (it goes on until it succeeds)
+            _repaintTimer.Start();
+        }
+
+        // A row that cannot be drawn does not take the others with it: its name is written plainly.
+        private void DrawRowGuarded(Graphics g, StripRow r, Rectangle row)
+        {
+            GraphicsState before = g.Save();
+            try
+            {
+                DrawRow(g, r, row);
+            }
+            catch (Exception ex)
+            {
+                _paintTrouble = true;
+                AddInLog.Error("DrawRow", ex);
+                g.Restore(before);
+                using (var back = new SolidBrush(Theme.BarBack)) g.FillRectangle(back, row);
+                using (var brush = new SolidBrush(Theme.BarBack.GetBrightness() < 0.5f ? Color.White : Color.Black))
+                using (var format = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                {
+                    var area = new Rectangle(row.Left + Px(12), row.Top, Math.Max(1, row.Width - Px(20)), row.Height);
+                    g.DrawString(r.IsFolder ? r.FolderName : r.Display ?? r.Sheet, SystemFonts.MessageBoxFont, brush, area, format);
+                }
+            }
+        }
+
+        private void PaintAll(Graphics g)
+        {
             g.Clear(Theme.BarBack);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -1200,7 +1265,7 @@ namespace VerticalSheetTabs
                 else if (_animClock != null && (_rows[i].IsFolder ? (_animFolders != null && _animFolders.Contains(_rows[i].FolderId)) : (_rows[i].Sheet == _animSheet || (_animSheets != null && _rows[i].Sheet != null && _animSheets.Contains(_rows[i].Sheet))))) wobbling.Add(i);
                 else
                 {
-                    DrawRow(g, _rows[i], row);
+                    DrawRowGuarded(g, _rows[i], row);
                     if (IsFadedRow(_rows[i])) DrawFadedPlace(g, row);
                 }
             }
@@ -1222,7 +1287,7 @@ namespace VerticalSheetTabs
                 g.ScaleTransform((float)f.ScaleX, (float)f.ScaleY);
                 g.TranslateTransform(-pivot.X, -pivot.Y);
                 _transforming = true;
-                try { DrawRow(g, _rows[index], row); }
+                try { DrawRowGuarded(g, _rows[index], row); }
                 finally { _transforming = false; g.Restore(state); }
             }
 
@@ -4172,9 +4237,39 @@ namespace VerticalSheetTabs
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_LBUTTONDBLCLK = 0x0203;
 
+        // While an operation waits for Excel (PaneManager.BeginPump), the mouse messages of all tabs are kept, and posted again in their
+        // order when it has ended: they are handled after the operation, not in the middle of it. (Everything here is on Excel's UI thread.)
+        private static bool _holdMouse;
+        private static readonly List<Message> _heldMouse = new List<Message>();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        public static void HoldMouse()
+        {
+            _holdMouse = true;
+        }
+
+        public static void ReleaseMouse()
+        {
+            _holdMouse = false;
+            Message[] held = _heldMouse.ToArray();
+            _heldMouse.Clear();
+            foreach (Message h in held) PostMessage(h.HWnd, h.Msg, h.WParam, h.LParam);
+        }
+
+        private const int WM_MOUSEMOVE = 0x0200;
+        private const int WM_MOUSELAST = 0x020E;
+
         protected override void WndProc(ref Message m)
         {
             if (IsSample) { base.WndProc(ref m); return; }
+            if (_holdMouse && m.Msg >= WM_MOUSEMOVE && m.Msg <= WM_MOUSELAST)
+            {
+                if (m.Msg != WM_MOUSEMOVE) _heldMouse.Add(m); // (a move that is late means nothing)
+                m.Result = IntPtr.Zero;
+                return;
+            }
             if ((m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK) && _editor == null)
             {
                 long l = m.LParam.ToInt64();
@@ -4982,6 +5077,7 @@ namespace VerticalSheetTabs
                 if (_longPress != null) _longPress.Dispose();
                 if (_canTimer != null) _canTimer.Dispose();
                 if (_copiedTimer != null) _copiedTimer.Dispose();
+                if (_repaintTimer != null) _repaintTimer.Dispose();
                 DisposeWallpaper();
                 _tip.Dispose();
             }

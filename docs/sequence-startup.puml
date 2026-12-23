@@ -24,10 +24,12 @@ alt このウィンドウに、同じブックのペインがある
   P --> P : 何もしない
 else
   P -> M : WorkbookSettings.Load (PCの設定ファイルとブックのプロパティ)
+  P -> M : FolderStore.Load / HistoryStore.Load
   P -> C : new TabPaneControl
   P -> XL : CustomTaskPanes.Add (ペインを作る)
-  P -> M : FolderStore.Load / HistoryStore.Load
+  note right of P : 作っている間の WindowActivate では、\n同じウィンドウのペインを重ねて作らない
   P -> C : 見た目の設定を渡す、イベントをつなぐ
+  P -> P : _entries に登録 (途中で失敗したら、ペインを片づける)
   P -> P : ApplyMode (ペインを出す / 隠す)、SyncSheets
 end
 
