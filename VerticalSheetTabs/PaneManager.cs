@@ -171,21 +171,66 @@ namespace VerticalSheetTabs
                 PurgeEntry(existing);
             }
 
+            // Making a pane lets Excel raise its events (WindowActivate), which ask for this window's pane again: it is being made.
+            if (!_making.Add(hwnd)) return;
+            Entry entry;
+            try { entry = MakePane(window, workbook, hwnd); }
+            finally { _making.Remove(hwnd); }
+
+            // A workbook that an older version saved in the "vertical only" mode has its horizontal tabs hidden: they come back.
+            if (entry.Settings.LegacyVerticalOnly)
+            {
+                try { SetHorizontalTabs(entry, true); }
+                catch (Exception) { }
+            }
+            ApplyMode(entry);
+            SyncSheets(entry);
+            NotifyBadgeEvents();
+        }
+
+        private readonly HashSet<int> _making = new HashSet<int>(); // the windows whose pane is being made
+
+        // Makes the pane of a window and its entry. What can fail in the workbook is read before there is a pane; when something fails
+        // afterwards, the pane is taken away again: one without an entry would stay empty for ever, beside the one made at the next try.
+        private Entry MakePane(Excel.Window window, Excel.Workbook workbook, int hwnd)
+        {
             // The looks come from the PC's settings file, the width and the sheet-name rule from the workbook.
             var settings = WorkbookSettings.Load(workbook);
+            BookState book = FindBook(workbook) ?? LoadBook(workbook, settings);
+            SheetHistory history = HistoryStore.Load(workbook);
 
             var control = new TabPaneControl();
-            var pane = _collection.Add(control, PaneTitle, window);
-            pane.DockPosition = ToDock(settings.Side);
-            pane.Width = 150; // temporary; the real width is applied in InitializeWidth
+            CustomTaskPane pane = null;
+            try
+            {
+                pane = _collection.Add(control, PaneTitle, window);
+                pane.DockPosition = ToDock(settings.Side);
+                pane.Width = 150; // temporary; the real width is applied in InitializeWidth
 
-            var entry = new Entry { Pane = pane, Control = control, Window = window, Workbook = workbook, Settings = settings };
-            entry.Hwnd = hwnd;
-            entry.Book = FindBook(workbook) ?? LoadBook(workbook, settings);
-            if (!entry.Book.Listed) IsListed(entry); // (notes that it is)
-            entry.History = HistoryStore.Load(workbook);
-            _entries[hwnd] = entry;
+                var entry = new Entry { Pane = pane, Control = control, Window = window, Workbook = workbook, Settings = settings };
+                entry.Hwnd = hwnd;
+                entry.History = history;
+                Connect(entry);
+                // (another window of the workbook may have got its pane while this one was made: they share one state)
+                entry.Book = FindBook(workbook) ?? book;
+                if (!entry.Book.Listed) IsListed(entry); // (notes that it is)
+                _entries[hwnd] = entry;
+                return entry;
+            }
+            catch (Exception)
+            {
+                if (pane != null) RemovePane(pane);
+                try { control.Dispose(); } catch (Exception) { }
+                throw;
+            }
+        }
 
+        // The looks of a new pane, and what its control asks for.
+        private void Connect(Entry entry)
+        {
+            WorkbookSettings settings = entry.Settings;
+            TabPaneControl control = entry.Control;
+            CustomTaskPane pane = entry.Pane;
             control.OutlineVisible = settings.OutlineVisible;
             control.OutlineLevel = settings.OutlineLevel;
             control.SelectionStyle = settings.SelectStyle;
@@ -209,8 +254,8 @@ namespace VerticalSheetTabs
             control.MoreColorsProvider = () => PickMoreColor(entry);
             control.SelectionRequested += (names, active) =>
             {
-                CommitCellEdit(entry);
-                SelectSheets(entry, names, active);
+                if (CommitCellEdit(entry)) SelectSheets(entry, names, active);
+                else SyncSheets(entry); // (the tabs show Excel's selection again)
             };
             control.GridFocusRequested += hadFocus => FocusGrid(entry, hadFocus);
             control.GridFocusForced += () => { entry.SelectionChanged = true; FocusGrid(entry, true); };
@@ -269,16 +314,6 @@ namespace VerticalSheetTabs
                 if (withSheets) DeleteItems(entry, new string[0], folders);
                 else DeleteFoldersOnly(entry, folders);
             };
-
-            // A workbook that an older version saved in the "vertical only" mode has its horizontal tabs hidden: they come back.
-            if (settings.LegacyVerticalOnly)
-            {
-                try { SetHorizontalTabs(entry, true); }
-                catch (Exception) { }
-            }
-            ApplyMode(entry);
-            SyncSheets(entry);
-            NotifyBadgeEvents();
         }
 
         // The state of a workbook that already has a pane in another window, or null.
@@ -709,7 +744,7 @@ namespace VerticalSheetTabs
         // measured cost of one pass (at most about 1/8 of the time is spent here), between 0.3 and 3 s.
         public void SyncAll()
         {
-            if (_closed) return;
+            if (_closed || _pumping) return;
             var watch = System.Diagnostics.Stopwatch.StartNew();
             SyncEntries();
             watch.Stop();
@@ -723,6 +758,7 @@ namespace VerticalSheetTabs
         {
             // a dialog of Excel is open: neither the panes are looked after nor the sheets read
             if (ExcelMainWindowDisabled(null)) return;
+            RemoveLeftPanes();
 
             // A pane that is missing for an open window (the close was cancelled, or the pane could not
             // be created while Excel was showing a dialog) is created again, at most every 3 seconds.
@@ -830,7 +866,7 @@ namespace VerticalSheetTabs
         // timer syncs them as always.
         public void SyncSheetOf(object sheet)
         {
-            if (_closed) return;
+            if (_closed || _pumping) return; // (the timer looks again when the pumping has ended)
             string book = null;
             try
             {
@@ -900,15 +936,37 @@ namespace VerticalSheetTabs
             {
                 if (pair.Value == entry) _entries.Remove(pair.Key);
             }
+            RemovePane(entry.Pane);
+            NotifyBadgeEvents();
+        }
+
+        // Panes Excel did not let go of (it was busy): tried again at the next ticks, or they would stay, empty.
+        private readonly List<KeyValuePair<CustomTaskPane, int>> _leftPanes = new List<KeyValuePair<CustomTaskPane, int>>();
+        private const int MaxRemoveTries = 20;
+
+        private void RemovePane(CustomTaskPane pane, int tries = 0)
+        {
             try
             {
-                _collection.Remove(entry.Pane);
+                _collection.Remove(pane);
+                return;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Already gone.
+                bool there = true;
+                try { there = _collection.Contains(pane); } catch (Exception) { }
+                if (!there) return; // (it went with its window)
+                AddInLog.Error("RemovePane", ex);
             }
-            NotifyBadgeEvents();
+            if (tries < MaxRemoveTries) _leftPanes.Add(new KeyValuePair<CustomTaskPane, int>(pane, tries + 1));
+        }
+
+        private void RemoveLeftPanes()
+        {
+            if (_leftPanes.Count == 0) return;
+            var left = _leftPanes.ToArray();
+            _leftPanes.Clear();
+            foreach (var p in left) RemovePane(p.Key, p.Value);
         }
 
         // Returns false when Excel could not be asked (busy, or the window/workbook is gone).
@@ -1274,7 +1332,7 @@ namespace VerticalSheetTabs
             {
                 var target = entry.Workbook.Sheets[sheet] as Excel.Worksheet;
                 if (target != null && target.ProtectContents) return; // (already protected: the mark never takes the protection off)
-                CommitCellEdit(entry);
+                if (!CommitCellEdit(entry)) return;
                 // Only this sheet is selected: SelectSheets keeps a group when the sheet is in it, and Excel's "Protect Sheet" on a group that has
                 // a protected sheet is refused ("this command cannot be used on a protected sheet").
                 if (target != null) target.Select(true);
@@ -1316,7 +1374,7 @@ namespace VerticalSheetTabs
                 screen = real;
                 IntPtr under = WindowFromPhysicalPoint(screen);
                 if (under == IntPtr.Zero || GetAncestor(under, 2) != new IntPtr(entry.Window.Hwnd)) return; // (not over this window)
-                CommitCellEdit(entry);
+                if (!CommitCellEdit(entry)) return;
                 var start = entry.Window.RangeFromPoint(screen.X, screen.Y) as Excel.Range;
                 if (start == null) return; // (over something that is not a cell)
                 var ws = start.Worksheet;
@@ -1429,7 +1487,7 @@ namespace VerticalSheetTabs
             entry.Busy = true;
             try
             {
-                CommitCellEdit(entry);
+                if (!CommitCellEdit(entry)) return;
                 var ws = entry.Workbook.Sheets[c.Sheet] as Excel.Worksheet;
                 if (ws == null) return;
                 ws.Activate();
@@ -1777,7 +1835,7 @@ namespace VerticalSheetTabs
         {
             string key = entry.History.Keys[at];
             string name = map[key];
-            CommitCellEdit(entry);
+            if (!CommitCellEdit(entry)) return;
             entry.History.Cursor = at; // the sync then finds the active sheet where the history stands: nothing is added
             // a sheet in a closed folder: the folder is opened to show it
             FolderNode folder = entry.Folders.Nodes.Find(n => n.IsFolder && !n.Expanded && n.Sheets.Contains(key));
@@ -3216,8 +3274,7 @@ namespace VerticalSheetTabs
             Excel.Workbook wb = entry.Workbook;
 
             // a cell being edited is entered first (as for the other commands); Excel shows no dialog while editing
-            CommitCellEdit(entry);
-            if (IsExcelEditing()) return false;
+            if (!CommitCellEdit(entry)) return false;
 
             // the dialog edits the palette of the active workbook: it has to be this one
             try { entry.Window.Activate(); } catch (Exception) { }
@@ -3277,7 +3334,7 @@ namespace VerticalSheetTabs
         private void InsertSheet(Entry entry)
         {
             if (entry.Busy) return;
-            CommitCellEdit(entry);
+            if (!CommitCellEdit(entry)) return;
             entry.Busy = true;
             try
             {
@@ -3336,7 +3393,7 @@ namespace VerticalSheetTabs
             // Excel's events for the new sheet start a sync while the sheet still has its own name; with the
             // name rule on, that would move the sheet (or the sheets around it) before it is named
             if (entry.Busy) return;
-            CommitCellEdit(entry);
+            if (!CommitCellEdit(entry)) return;
             entry.Busy = true;
             try
             {
@@ -3691,9 +3748,28 @@ namespace VerticalSheetTabs
         [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint count, KeyInput[] inputs, int size);
 
-        // Presses and releases the keys: each pair is (key, true = released).
-        private static void SendKeys(params KeyValuePair<byte, bool>[] events)
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        // SendInput types into whatever program is in front.
+        private static bool ExcelInFront()
         {
+            uint process;
+            return GetWindowThreadProcessId(GetForegroundWindow(), out process) == GetCurrentThreadId();
+        }
+
+        // Presses and releases the keys: each pair is (key, true = released). False, and nothing is typed, when another program is in
+        // front (the user switched away meanwhile), or Windows does not take the keys.
+        private static bool SendKeys(params KeyValuePair<byte, bool>[] events)
+        {
+            if (!ExcelInFront())
+            {
+                AddInLog.Warn("SendKeys", "Excel is not in front");
+                return false;
+            }
             var inputs = new KeyInput[events.Length];
             for (int i = 0; i < events.Length; i++)
             {
@@ -3701,7 +3777,7 @@ namespace VerticalSheetTabs
                 inputs[i].U.Keyboard.wVk = events[i].Key;
                 inputs[i].U.Keyboard.dwFlags = events[i].Value ? (uint)KeyUp : 0u;
             }
-            SendInput((uint)inputs.Length, inputs, System.Runtime.InteropServices.Marshal.SizeOf(typeof(KeyInput)));
+            return SendInput((uint)inputs.Length, inputs, System.Runtime.InteropServices.Marshal.SizeOf(typeof(KeyInput))) != 0;
         }
 
         // Waits for a message to arrive (or the time to pass) instead of sleeping, then lets the messages be handled.
@@ -3709,6 +3785,22 @@ namespace VerticalSheetTabs
         private static extern uint MsgWaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint milliseconds, uint wakeMask);
 
         private const uint QsAllInput = 0x04FF;
+
+        // The messages are being pumped in the middle of an operation. Until it goes on, no sync runs (it would see, and show, a state in
+        // between), and clicks on the tabs wait (TabStrip.HoldMouse): they would start a second operation inside the first.
+        private bool _pumping;
+
+        private void BeginPump()
+        {
+            _pumping = true;
+            TabStrip.HoldMouse();
+        }
+
+        private void EndPump()
+        {
+            _pumping = false;
+            TabStrip.ReleaseMouse();
+        }
 
         private static void PumpMessages(int milliseconds)
         {
@@ -3804,18 +3896,31 @@ namespace VerticalSheetTabs
         // The sheet cannot be switched while editing, so Ctrl+Enter is pressed for the user (it enters the
         // text and keeps the cell), and the switch is made when the editing has ended. The click did not
         // take the focus away from the edit window (TabStrip.WndProc), so the keys reach it.
-        private static void CommitCellEdit(Entry entry)
+        // False: the operation must not go on (the cell is still edited, for example because Excel refused what was typed; or the
+        // window was closed meanwhile; or this is an operation started while another one waits here).
+        private bool CommitCellEdit(Entry entry)
         {
-            if (!IsExcelEditing()) return;
-            SendKeys(
-                new KeyValuePair<byte, bool>(VkControl, false), new KeyValuePair<byte, bool>(VkReturn, false),
-                new KeyValuePair<byte, bool>(VkReturn, true), new KeyValuePair<byte, bool>(VkControl, true));
-            // the keys are handled by Excel's message loop, which is this thread: let it run
-            for (int i = 0; i < 60; i++)
+            if (_pumping) return false;
+            if (!IsExcelEditing()) return true;
+            BeginPump();
+            try
             {
-                System.Windows.Forms.Application.DoEvents();
-                if (!IsExcelEditing()) return;
-                PumpMessages(25);
+                if (!SendKeys(
+                    new KeyValuePair<byte, bool>(VkControl, false), new KeyValuePair<byte, bool>(VkReturn, false),
+                    new KeyValuePair<byte, bool>(VkReturn, true), new KeyValuePair<byte, bool>(VkControl, true))) return false;
+                // the keys are handled by Excel's message loop, which is this thread: let it run
+                for (int i = 0; i < 60; i++)
+                {
+                    System.Windows.Forms.Application.DoEvents();
+                    if (!IsExcelEditing()) return !_closed && _entries.ContainsValue(entry);
+                    PumpMessages(25);
+                }
+                AddInLog.Warn("CommitCellEdit", "the cell is still edited");
+                return false;
+            }
+            finally
+            {
+                EndPump();
             }
         }
 
@@ -3838,9 +3943,9 @@ namespace VerticalSheetTabs
         // the focus afterwards. Such a click (hadFocus) comes after a click on a folder, on the active tab or a right
         // click (which give the pane the focus); a click that chooses a sheet does not (TabStrip.WndProc). Excel is
         // then sent F6, which ends the pane's hold on the keyboard.
-        private static void FocusGrid(Entry entry, bool hadFocus)
+        private void FocusGrid(Entry entry, bool hadFocus)
         {
-            if (!entry.SelectionChanged) return;
+            if (!entry.SelectionChanged || _pumping) return;
             entry.SelectionChanged = false;
             try
             {
@@ -3849,8 +3954,17 @@ namespace VerticalSheetTabs
                     // F6, the key with which Excel itself moves the focus on to the next part of its window, ends the
                     // pane's hold. Hiding and showing the pane again (as before) also ended it, but Excel then laid the
                     // window out twice and it flickered.
-                    SendKeys(new KeyValuePair<byte, bool>(VkF6, false), new KeyValuePair<byte, bool>(VkF6, true));
-                    for (int i = 0; i < 10; i++) PumpMessages(10);
+                    BeginPump();
+                    try
+                    {
+                        if (!SendKeys(new KeyValuePair<byte, bool>(VkF6, false), new KeyValuePair<byte, bool>(VkF6, true))) return;
+                        for (int i = 0; i < 10; i++) PumpMessages(10);
+                    }
+                    finally
+                    {
+                        EndPump();
+                    }
+                    if (_closed || !_entries.ContainsValue(entry)) return;
                 }
                 IntPtr grid = IntPtr.Zero;
                 var name = new System.Text.StringBuilder(64);

@@ -215,6 +215,13 @@ namespace VerticalSheetTabs
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            // (an exception here would leave a red cross in place of the colors)
+            try { PaintCells(e); }
+            catch (Exception ex) { AddInLog.Error("TabColorPalette.OnPaint", ex); }
+        }
+
+        private void PaintCells(PaintEventArgs e)
+        {
             base.OnPaint(e);
             foreach (var t in _titles)
             {
