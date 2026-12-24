@@ -11,7 +11,7 @@ participant "設定・モデル\nPcSettings / WorkbookSettings\nFolderStore / Hi
 
 == 起動 ==
 XL -> T : Startup
-T -> P : new PaneManager (タイマー 0.3秒を開始)
+T -> P : new PaneManager (CommandBars.OnUpdate を購読、タイマー 0.3秒を開始)
 T -> XL : イベントを購読\n(WindowActivate・SheetActivate・WorkbookBeforeSave)
 note right of T : SheetChange・SheetCalculate・SheetDeactivate は、\nバッジを出すウィンドウがあるときだけ購読する\n(PaneManager.BadgeEventsWanted)
 T -> P : EnsureAllPanes (見えているウィンドウのうち、ペインが無いもの)
@@ -33,8 +33,13 @@ else
   P -> P : ApplyMode (ペインを出す / 隠す)、SyncSheets
 end
 
-== 0.3から3秒おきの同期 ==
+== Excelの通知を受けた同期 ==
+XL -> P : CommandBars.OnUpdate (Excelで何かが行われた)
+P -> P : _changed = true (印を付けるだけ。Excelに触れない)
 loop タイマーの Tick
+  opt 通知が来ていない、縦タブも使っていない、読み残しもない、前回から3秒たっていない
+    P --> P : 読まない (Excelに触れない)
+  end
   P -> P : SyncAll → SyncEntries
   alt Excelのメインウィンドウが無効 (ダイアログが開いている)
     P --> P : Excelに触れない
@@ -58,7 +63,7 @@ loop タイマーの Tick
       end
     end
   end
-  P -> P : 1回の処理時間の8倍で周期を調整 (0.3から3秒)
+  P -> P : 次に読むまでの間隔を決める\n(1回の処理時間の8倍。0.3から3秒)
 end
 
 == SheetActivate ==

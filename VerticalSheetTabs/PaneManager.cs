@@ -132,13 +132,20 @@ namespace VerticalSheetTabs
             // slow to look at is not looked at again at once.
             public Dictionary<string, DateTime> BadgeScanned = new Dictionary<string, DateTime>();
             public Dictionary<string, int> BadgeCost = new Dictionary<string, int>();
+            // When the errors of each sheet were last counted (the part that takes long; the events tell when they may have changed).
+            public Dictionary<string, DateTime> BadgeErrorsAt = new Dictionary<string, DateTime>();
+            // The last sync did not see everything (Excel was busy, an operation was running, the sync itself changed something): the next
+            // tick reads again, whether Excel tells of a change or not.
+            public bool Stale = true;
+            // When the sheets were last read (PaneManager.Now).
+            public long ReadAt = -100000;
         }
 
         private readonly CustomTaskPaneCollection _collection;
         private readonly Dictionary<int, Entry> _entries = new Dictionary<int, Entry>();
-        // Excel raises no events for rename, reorder or hide/unhide, so the lists
-        // are re-read on a short timer (cheap: only names are compared).
-        private readonly Timer _timer = new Timer { Interval = 300 };
+        // Excel raises no events for rename, reorder or hide/unhide. It does raise CommandBars.OnUpdate after nearly everything that is
+        // done in it (not for a tab color set by a program), without telling what: then the lists are read again, by this timer (see Tick).
+        private readonly Timer _timer = new Timer { Interval = TickMs };
 
         // The title bar of the task pane (Excel always shows one).
         public const string PaneTitle = "縦タブ";
@@ -149,7 +156,17 @@ namespace VerticalSheetTabs
         {
             _collection = collection;
             _app = app;
-            _timer.Tick += (s, e) => SyncAll();
+            try
+            {
+                _bars = app.CommandBars; // (kept: the events end when the object is collected)
+                _bars.OnUpdate += OnExcelUpdate;
+            }
+            catch (Exception ex)
+            {
+                AddInLog.Error("CommandBars.OnUpdate", ex);
+                _bars = null; // (every tick reads, as if there always were a change)
+            }
+            _timer.Tick += (s, e) => Tick();
             _timer.Start();
         }
 
@@ -765,6 +782,9 @@ namespace VerticalSheetTabs
         public void Shutdown()
         {
             _closed = true;
+            try { if (_bars != null) _bars.OnUpdate -= OnExcelUpdate; }
+            catch (Exception ex) { AddInLog.Error("CommandBars.OnUpdate off", ex); }
+            _bars = null;
             _timer.Stop();
             _timer.Dispose();
             foreach (Entry entry in new List<Entry>(_entries.Values))
@@ -782,17 +802,112 @@ namespace VerticalSheetTabs
             WobbleSounds.Shutdown();
         }
 
-        // Reading every sheet's name, visibility and tab color costs several COM calls per sheet, so
-        // with hundreds of sheets a fixed 300 ms period would keep Excel busy. The period follows the
-        // measured cost of one pass (at most about 1/8 of the time is spent here), between 0.3 and 3 s.
+        // ---- when the sheets are read ----
+        // Reading every sheet's name, visibility and tab color costs several COM calls per sheet. So it is done when something may have
+        // changed (Excel's OnUpdate, the vertical tabs are being used, the last sync did not see everything), and else only now and then,
+        // for what Excel does not tell. Between two readings there are at least 0.3 s, and more when one takes long: at most about 1/8 of
+        // the time is spent here (1/30 while nothing changes).
+        private const int TickMs = 300;
+        private const int SoonMs = 50;      // after a notice that comes when nothing was going on
+        private const int SafetyMs = 3000;  // read again without any notice
+        private Microsoft.Office.Core.CommandBars _bars;
+        private bool _changed = true;
+        private static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+        private static long Now { get { return Clock.ElapsedMilliseconds; } }
+        private long _readAt = -100000;
+        private long _cost;
+        private long _paneUsedUntil = -1;
+        // the last time Excel told of a change, or the tabs were used (for the badges of the sheets no event told of)
+        private static DateTime _lastChange = DateTime.UtcNow;
+
+        private long Gap { get { return Math.Max(TickMs, Math.Min(3000, _cost * 8)) - 20; } }
+
+        // Excel raises this very often, and in the middle of its own work: nothing is asked here.
+        private void OnExcelUpdate()
+        {
+            try
+            {
+                if (_closed) return;
+                _lastChange = DateTime.UtcNow;
+                if (_changed) return;
+                _changed = true;
+                if (Now - _readAt >= Gap) _timer.Interval = SoonMs;
+            }
+            catch (Exception ex)
+            {
+                AddInLog.Error("OnUpdate", ex);
+            }
+        }
+
+        private void Tick()
+        {
+            if (_closed) return;
+            if (_timer.Interval != TickMs) _timer.Interval = TickMs;
+            if (_pumping) return;
+            // a dialog of Excel is open: nothing is asked now, and what it did is read when it has been closed
+            if (ExcelMainWindowDisabled(null)) { _changed = true; return; }
+            if (OwnWindowInUse()) _paneUsedUntil = Now + 1000; // (what a click started may take a moment)
+            if (Now <= _paneUsedUntil) { _changed = true; _lastChange = DateTime.UtcNow; }
+            bool wanted = _bars == null || _changed || _leftPanes.Count > 0 || _entries.Values.Any(NeedsReading);
+            if (Now - _readAt >= (wanted ? Gap : Math.Max(SafetyMs, Math.Min(10000, _cost * 30))))
+            {
+                SyncAll();
+                return;
+            }
+            // Without a call into Excel: a window that was closed, and a cell that is being edited.
+            foreach (Entry entry in new List<Entry>(_entries.Values))
+            {
+                if (entry.Hwnd != 0 && !IsWindow(new IntPtr(entry.Hwnd))) PurgeEntry(entry);
+                else AllowPaneInput(entry);
+            }
+        }
+
+        // Something of this window is unfinished: it is read at the next tick without a notice of Excel.
+        private static bool NeedsReading(Entry entry)
+        {
+            return entry.Stale || entry.SyncsDone < OpeningSyncs || entry.Failures > 0 || entry.KeyMisses > 0
+                || entry.Book.ClosingChecks > 0 || entry.Book.FoldersPending || entry.Book.SettingsPending
+                || (entry.WantVisible && entry.BadgeDirty.Count > 0);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct LastInput
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LastInput info);
+
+        // The mouse or the keyboard was used just now, with the pointer over a window of the add-in (the tabs, one of their menus) or the
+        // keyboard in one. A pointer that only rests there is not a use.
+        private static bool OwnWindowInUse()
+        {
+            try
+            {
+                if (!ExcelInFront()) return false;
+                var last = new LastInput { cbSize = 8 };
+                if (GetLastInputInfo(ref last) && unchecked((uint)Environment.TickCount - last.dwTime) > 2 * TickMs) return false;
+                return System.Windows.Forms.Control.FromChildHandle(WindowFromPoint(System.Windows.Forms.Cursor.Position)) != null
+                    || System.Windows.Forms.Control.FromChildHandle(GetFocus()) != null;
+            }
+            catch (Exception)
+            {
+                return true;
+            }
+        }
+
         public void SyncAll()
         {
             if (_closed || _pumping) return;
-            var watch = System.Diagnostics.Stopwatch.StartNew();
+            _changed = false; // (a notice that comes while the sheets are read counts for the next time)
+            _readAt = Now;
             SyncEntries();
-            watch.Stop();
-            int next = (int)Math.Max(300, Math.Min(3000, watch.ElapsedMilliseconds * 8));
-            if (_timer.Interval != next) _timer.Interval = next;
+            _cost = Now - _readAt;
         }
 
         private DateTime _lastEnsure = DateTime.MinValue;
@@ -800,7 +915,7 @@ namespace VerticalSheetTabs
         private void SyncEntries()
         {
             // a dialog of Excel is open: neither the panes are looked after nor the sheets read
-            if (ExcelMainWindowDisabled(null)) return;
+            if (ExcelMainWindowDisabled(null)) { _changed = true; return; }
             RemoveLeftPanes();
 
             // A pane that is missing for an open window (the close was cancelled, or the pane could not
@@ -820,16 +935,22 @@ namespace VerticalSheetTabs
 
             foreach (Entry entry in new List<Entry>(_entries.Values))
             {
-                SyncEntry(entry);
+                SyncEntry(entry, false);
             }
         }
 
         // One window's sync, by the timer or an event (the caller has found no dialog of Excel open).
-        private void SyncEntry(Entry entry)
+        // sheetActivated: also when the pane is hidden (the history notes every sheet that is seen).
+        private void SyncEntry(Entry entry, bool sheetActivated)
         {
             if (!MayAsk(entry)) return;
             AllowPaneInput(entry);
             CheckHorizontalTabs(entry);
+            // Nobody sees a hidden pane: its sheets are read only now and then (the sheet-name rule, the folders and the history go on).
+            if (!entry.WantVisible && !sheetActivated && !entry.Stale && entry.SyncsDone >= OpeningSyncs && entry.Failures == 0
+                && entry.Book.ClosingChecks == 0 && Now - entry.ReadAt < SafetyMs - 100) return;
+            // (while a mouse button is down the tabs do not take over Excel's selection: once more when it is up)
+            if (System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None) _changed = true;
             if (SyncSheets(entry, true)) { entry.Failures = 0; entry.AliveRounds = 0; }
             else if (IsListed(entry) == false || HasWindow(entry) == false) PurgeEntry(entry); // (closed without an event: Application.EnableEvents was off)
             else if (++entry.Failures > 20) DropIfWindowGone(entry); // about 6 seconds without an answer
@@ -935,7 +1056,7 @@ namespace VerticalSheetTabs
                 try { name = entry.Workbook.Name; }
                 catch (Exception) { continue; } // (the timer looks after a window that is gone)
                 if (name != book) continue;
-                SyncEntry(entry);
+                SyncEntry(entry, true);
             }
         }
 
@@ -1016,6 +1137,7 @@ namespace VerticalSheetTabs
         // dialogChecked: the caller has just found no dialog of Excel open (the timer's sync of all windows).
         private static bool SyncSheets(Entry entry, bool dialogChecked = false)
         {
+            entry.Stale = true; // until the sheets have been read to the end
             if (entry.Busy) return true;
             // While Excel's "Protect Sheet" dialog is open the sync stays out of Excel.
             if (entry.ProtectAsking) return true;
@@ -1038,7 +1160,10 @@ namespace VerticalSheetTabs
             bool got = false;
             try
             {
-                got = SyncSheetsCore(entry);
+                bool again;
+                entry.ReadAt = Now;
+                got = SyncSheetsCore(entry, out again);
+                entry.Stale = !got || again || entry.SyncWrote;
                 return got;
             }
             finally
@@ -1059,8 +1184,10 @@ namespace VerticalSheetTabs
         // the first syncs of a pane, in which Excel may still mark the workbook as changed by itself
         private const int OpeningSyncs = 5;
 
-        private static bool SyncSheetsCore(Entry entry)
+        // again: the sheets were changed (put in order), and what the tabs show has not been read yet.
+        private static bool SyncSheetsCore(Entry entry, out bool again)
         {
+            again = false;
             try
             {
                 EnsureBookRead(entry, false);
@@ -1083,7 +1210,7 @@ namespace VerticalSheetTabs
                     }
                     else if (SheetVisibility(sheet) == Excel.XlSheetVisibility.xlSheetHidden) anyHidden = true;
                 }
-                if (RuleOn(entry) && EnforceNameGrouping(entry, allNames, true)) return true; // read again at the next tick
+                if (RuleOn(entry) && EnforceNameGrouping(entry, allNames, true)) { again = true; return true; } // read again at the next tick
                 entry.Control.HasHiddenSheets = anyHidden;
                 entry.Control.StructureProtected = entry.Workbook.ProtectStructure;
 
@@ -1110,7 +1237,7 @@ namespace VerticalSheetTabs
                 // a change of the rows is drawn now: the badges below may take a while (the sync would draw only at its end)
                 if (entry.Settings.Badges != BadgeKinds.None) entry.Control.PaintNow();
                 TrackHistory(entry, activeSheet, active, allNames);
-                UpdateBadges(entry, names, active, activeProtected);
+                if (entry.WantVisible || entry.Settings.Badges == BadgeKinds.None) UpdateBadges(entry, names, active, activeProtected);
                 return true;
             }
             catch (Exception ex)
@@ -1252,6 +1379,9 @@ namespace VerticalSheetTabs
         private const int BadgeBudgetMs = 30;
         // A sheet is looked at again after this many seconds (the events cannot tell of every change: a note, the protection of a sheet).
         private const int BadgeRefreshSeconds = 10;
+        // The same while nothing at all has happened in Excel since it was looked at, and for its errors (counting them takes long, and the
+        // events do tell when a sheet was changed or calculated; not when a macro has turned the events off).
+        private const int BadgeIdleSeconds = 60;
 
         // Called by the sync. With no badge chosen it does nothing at all. The sheets are looked at one after the other within a small
         // time budget per tick, so that a workbook with many sheets does not stop Excel, and a sheet that is being edited is left alone
@@ -1277,7 +1407,7 @@ namespace VerticalSheetTabs
                 {
                     if (!entry.Badges.ContainsKey(n) && !entry.BadgeDirty.ContainsKey(n)) entry.BadgeDirty[n] = DateTime.MinValue;
                 }
-                foreach (string gone in entry.BadgeScanned.Keys.Where(k => !wanted.Contains(k)).ToList()) { entry.BadgeScanned.Remove(gone); entry.BadgeCost.Remove(gone); }
+                foreach (string gone in entry.BadgeScanned.Keys.Where(k => !wanted.Contains(k)).ToList()) { entry.BadgeScanned.Remove(gone); entry.BadgeCost.Remove(gone); entry.BadgeErrorsAt.Remove(gone); }
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 DateTime now = DateTime.UtcNow;
                 BadgeKinds kinds = entry.Settings.Badges;
@@ -1300,18 +1430,20 @@ namespace VerticalSheetTabs
                     DateTime last;
                     if (entry.BadgeDirty[n] != DateTime.MinValue && entry.BadgeCost.TryGetValue(n, out cost) && entry.BadgeScanned.TryGetValue(n, out last)
                         && (now - last).TotalMilliseconds < cost * 20) continue;
-                    ScanOne(entry, n, now);
+                    ScanOne(entry, n, now, true);
                 }
 
                 // 3. the other sheets, now and then: whatever a missed event left behind is put right within a short time
                 if (clock.ElapsedMilliseconds < BadgeBudgetMs / 2)
                 {
                     foreach (string n in visibleNames
-                        .Where(v => !entry.BadgeDirty.ContainsKey(v) && (!entry.BadgeScanned.ContainsKey(v) || (now - entry.BadgeScanned[v]).TotalSeconds >= BadgeRefreshSeconds))
+                        .Where(v => !entry.BadgeDirty.ContainsKey(v) && (!entry.BadgeScanned.ContainsKey(v)
+                            || (now - entry.BadgeScanned[v]).TotalSeconds >= (_lastChange > entry.BadgeScanned[v] ? BadgeRefreshSeconds : BadgeIdleSeconds)))
                         .OrderBy(v => entry.BadgeScanned.ContainsKey(v) ? entry.BadgeScanned[v] : DateTime.MinValue).ToList())
                     {
                         if (clock.ElapsedMilliseconds > BadgeBudgetMs) break;
-                        ScanOne(entry, n, now);
+                        DateTime counted;
+                        ScanOne(entry, n, now, !entry.BadgeErrorsAt.TryGetValue(n, out counted) || (now - counted).TotalSeconds >= BadgeIdleSeconds);
                     }
                 }
                 entry.Control.SetBadges(entry.Badges);
@@ -1322,15 +1454,21 @@ namespace VerticalSheetTabs
             }
         }
 
-        private static void ScanOne(Entry entry, string name, DateTime now)
+        // errors: count them too; else the number known stays.
+        private static void ScanOne(Entry entry, string name, DateTime now, bool errors)
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             BadgeInfo info;
-            if (!ScanBadges(entry.Workbook, name, entry.Settings.Badges, out info)) return; // Excel is busy: the next tick
+            BadgeInfo before;
+            if (!entry.Badges.TryGetValue(name, out before)) errors = true;
+            BadgeKinds kinds = entry.Settings.Badges;
+            if (!ScanBadges(entry.Workbook, name, errors ? kinds : kinds & ~BadgeKinds.Error, out info)) return; // Excel is busy: the next tick
+            if (errors) entry.BadgeErrorsAt[name] = now;
+            else info.Errors = before.Errors;
             entry.Badges[name] = info;
             entry.BadgeDirty.Remove(name);
             entry.BadgeScanned[name] = now;
-            entry.BadgeCost[name] = (int)clock.ElapsedMilliseconds;
+            if (errors) entry.BadgeCost[name] = (int)clock.ElapsedMilliseconds;
         }
 
         // ---- the progress of a sheet: a custom property of the sheet, "todo" / "doing" / "done" ----
@@ -3997,11 +4135,19 @@ namespace VerticalSheetTabs
                     // F6, the key with which Excel itself moves the focus on to the next part of its window, ends the
                     // pane's hold. Hiding and showing the pane again (as before) also ended it, but Excel then laid the
                     // window out twice and it flickered.
+                    IntPtr before = GetFocus();
+                    bool inPane = System.Windows.Forms.Control.FromChildHandle(before) != null;
                     BeginPump();
                     try
                     {
                         if (!SendKeys(new KeyValuePair<byte, bool>(VkF6, false), new KeyValuePair<byte, bool>(VkF6, true))) return;
-                        for (int i = 0; i < 10; i++) PumpMessages(10);
+                        // until the focus has left the pane: Excel has then handled the key (0.1 s at most)
+                        for (int i = 0; i < 10; i++)
+                        {
+                            PumpMessages(10);
+                            IntPtr focus = GetFocus();
+                            if (inPane && focus != before && focus != IntPtr.Zero && System.Windows.Forms.Control.FromChildHandle(focus) == null) break;
+                        }
                     }
                     finally
                     {
