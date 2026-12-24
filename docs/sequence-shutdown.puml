@@ -73,6 +73,7 @@ T -> P : BadgeEventsWanted = null
 T -> XL : SheetChange / SheetCalculate / SheetDeactivate の購読を外す
 T -> P : Shutdown()
 P -> P : _closed = true (あとから来たイベントやタイマーは、何もしない)
+P -> XL : CommandBars.OnUpdate の購読を外す
 P -> P : タイマーを止めて、解放する
 loop すべての entry
   P -> Pane : Remove(entry.Pane)

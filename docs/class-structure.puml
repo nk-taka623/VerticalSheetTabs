@@ -19,6 +19,7 @@ class PaneManager {
   -_collection : CustomTaskPaneCollection
   -_entries : Dictionary<int, Entry>
   -_timer : Timer (300ms)
+  -_changed : bool (Excelの通知が来た)
   +BadgeEventsWanted : Action<bool>
   +EnsurePane(window, workbook)
   +EnsureAllPanes()
