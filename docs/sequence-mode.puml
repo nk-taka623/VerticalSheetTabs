@@ -22,7 +22,7 @@ P -> P : ApplyMode(entry)
 alt 縦タブを出す
   P -> Pane : Visible = true (WantVisible = true、IgnoreVisibleUntil = 1秒後)
   P -> P : 250ms 後に InitializeWidth (保存した幅 VTab.Width を、実際のDPIで戻す)
-  P -> P : VerifyWidth (300msごとに最大4回、幅のずれを直す)
+  P -> P : SettleWidth (300msごとに最大40回。反映を待ち、\n枠の幅を決め直す。遅いときは、Excelに反映を促す)
 else 出さない
   P -> Pane : Visible = false
 end
