@@ -86,7 +86,8 @@ namespace VerticalSheetTabs
             public WorkbookSettings Settings;
             // Pane width minus content width (title bar border, scrollbar gap); measured once.
             public int Chrome;
-            public bool Initialized;
+            public bool Initialized;          // the pane has the width it was meant to have
+            public int UnsettledWidth = -1;   // Excel never gave the pane that width: the width it had instead (not stored in the workbook)
             // Excel's "Protect Sheet" dialog is open because of a click on a done mark: a second request must not start another one.
             public bool ProtectAsking;
             public System.Drawing.Color[] ThemeCache;   // the workbook's theme colors, read at most every few seconds
@@ -600,48 +601,90 @@ namespace VerticalSheetTabs
                 int contentPx = entry.Settings.WidthDip > 0
                     ? (int)Math.Round(entry.Settings.WidthDip * dpi / 96.0)
                     : InitialContentWidth(entry.Settings, dpi);
-                entry.Pane.Width = contentPx + entry.Chrome;
-                entry.Initialized = true;
-                VerifyWidth(entry, contentPx, 0);
+                SettleWidth(entry, contentPx);
             }
             catch (Exception ex)
             {
                 AddInLog.Error("InitializeWidth", ex);
                 // The pane may have been closed meanwhile.
-            }
-            finally
-            {
                 entry.InitPending = false;
             }
         }
 
-        // The pane is laid out by Excel after the width was set, so the frame width measured at that moment
-        // can be wrong (a busy Excel, another DPI). The content width is read back a little later and
-        // corrected by the difference, a few times; this way the stored width comes back exactly.
-        private void VerifyWidth(Entry entry, int contentPx, int attempt)
+        // no size, no move, no order, no activation, frame changed
+        private const uint SwpFrameOnly = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        private const int WidthTries = 40; // (about 12 seconds; longer while Excel is busy)
+
+        // Gives the pane the width that makes its content contentPx wide. Excel lays the pane out some time after the width was set (a busy
+        // Excel or a slow PC: much later), and the width of the frame is known only then. So the content is measured until it is right:
+        // - the width set last and the content differ by a plausible frame: the pane is laid out, and the frame is that difference;
+        // - else the content still has an old width, which tells nothing. It is waited for. Now and then Excel has taken the width and still
+        //   does not lay the pane out for about 10 seconds; it does at once when its window is told that its frame has changed.
+        // Never is a difference added to the width the pane has: with an old content width it would be added again and again.
+        private void SettleWidth(Entry entry, int contentPx)
         {
-            if (attempt >= 4) return;
+            int maxFrame = (int)Math.Round(60 * DpiHelper.GetDpi(entry.Control.Handle) / 96.0);
+            int wanted = contentPx + entry.Chrome;
+            int tries = 0, right = 0, pressedAt = -1;
+            entry.Pane.Width = wanted;
             var timer = new Timer { Interval = 300 };
-            timer.Tick += (s, e) =>
+            Action<bool> end = settled =>
             {
                 timer.Stop();
                 timer.Dispose();
+                entry.InitPending = false;
+                entry.Initialized = settled;
+            };
+            timer.Tick += (s, e) =>
+            {
                 try
                 {
-                    if (!_entries.ContainsValue(entry) || !entry.Pane.Visible) return;
-                    // the user is dragging the splitter: leave it alone
-                    if (System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None) return;
+                    // (a pane that is hidden meanwhile gets its width when it is shown again)
+                    if (_closed || !_entries.ContainsValue(entry) || !entry.Pane.Visible) { end(false); return; }
                     int actual = entry.Control.Width;
-                    if (actual > 0 && Math.Abs(actual - contentPx) > 1)
+                    if (System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None)
                     {
-                        entry.Pane.Width += contentPx - actual;
-                        VerifyWidth(entry, contentPx, attempt + 1);
+                        // the user may be dragging the splitter: then the width is the user's
+                        if (pressedAt >= 0 && actual != pressedAt) end(true);
+                        pressedAt = actual;
+                        return;
+                    }
+                    pressedAt = -1;
+                    if (Math.Abs(actual - contentPx) <= 1)
+                    {
+                        if (++right >= 2) end(true);
+                        return;
+                    }
+                    right = 0;
+                    if (++tries >= WidthTries)
+                    {
+                        AddInLog.Warn("SettleWidth", "content " + actual + " px instead of " + contentPx);
+                        entry.UnsettledWidth = actual;
+                        end(true);
+                        return;
+                    }
+                    int frame = wanted - actual;
+                    if (frame >= 0 && frame <= maxFrame)
+                    {
+                        entry.Chrome = frame;
+                        wanted = contentPx + frame;
+                        entry.Pane.Width = wanted;
+                    }
+                    else if (tries % 2 == 1)
+                    {
+                        entry.Pane.Width = wanted;
+                        SetWindowPos(new IntPtr(entry.Window.Hwnd), IntPtr.Zero, 0, 0, 0, 0, SwpFrameOnly);
                     }
                 }
                 catch (Exception ex)
                 {
-                    AddInLog.Error("VerifyWidth", ex);
-                    // The pane was closed meanwhile.
+                    // Excel is busy, or the pane is closing: the next tick looks again.
+                    AddInLog.Error("SettleWidth", ex);
+                    if (++tries >= WidthTries) end(false);
                 }
             };
             timer.Start();
@@ -672,8 +715,8 @@ namespace VerticalSheetTabs
                 HistoryStore.Save(entry.Workbook, entry.History);
                 try
                 {
-                    // While the pane has never been shown (horizontal-only mode) the stored width stays as is.
-                    if (entry.Initialized && entry.Control.Width >= 40)
+                    // While the pane has never been shown (horizontal-only mode), or has not got its width yet, the stored width stays as is.
+                    if (entry.Initialized && entry.Control.Width >= 40 && entry.Control.Width != entry.UnsettledWidth)
                     {
                         entry.Settings.WidthDip = (int)Math.Round(entry.Control.Width * 96.0 / DpiHelper.GetDpi(entry.Control.Handle));
                     }
