@@ -29,7 +29,7 @@ end
 
 == 横タブの表示を、ユーザーが変えたとき ==
 U -> XL : オプション「シート見出しを表示する」を切り替える
-note right of XL : Excelにはイベントがない
+note right of XL : 専用のイベントはない\n(通知 OnUpdate は来る)
 loop 同期の Tick (ブックを開いた・ウィンドウを有効にした・シートを選んだときも、すぐ)
   P -> P : CheckHorizontalTabs (操作中・保護ダイアログ中・同期中は、読まない)
   P -> XL : DisplayWorkbookTabs を読む

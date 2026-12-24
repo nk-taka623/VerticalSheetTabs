@@ -25,7 +25,7 @@ database "D3 ブックの設定・進捗\n(VTab.Width / NameRule / Progress)" as
 database "D4 PCの設定\n(settings.ini)" as D4
 
 ' --- 同期 (Excel -> アドイン)
-XL --> P1 : シートの名前・表示状態・色・選択、\n横タブの表示 (0.3から3秒おき)
+XL --> P1 : シートの名前・表示状態・色・選択、\n横タブの表示 (Excelの通知を受けて)
 P1 --> P4 : シートの一覧と識別
 P1 --> P5 : アクティブなシート
 P1 --> P2 : シートの一覧・選択・色

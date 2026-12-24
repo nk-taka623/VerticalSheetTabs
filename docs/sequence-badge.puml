@@ -24,7 +24,7 @@ else
     P -> P : 2. 変更・再計算・離れたシート (BadgeDirty) のうち、\n0.5秒静かだったものを、古い順に ScanOne
     P -> XL : ScanBadges (数式エラー: Evaluate(SUMPRODUCT) / メモ: Comments + CommentsThreaded / 保護)
     note right of XL : 1回は30msまで。重いシートは、かかった時間の20倍が\n過ぎるまで調べ直さない。ブックは変更しない
-    P -> P : 3. ほかのシートを、10秒に1回、古い順に調べる\n(2 で使った時間が 15ms 未満のときだけ。全体で 30ms まで)
+    P -> P : 3. ほかのシートを、10秒に1回 (何も起きていなければ60秒に1回)、\n古い順に調べる。数式エラーは、60秒に1回だけ数え直す\n(2 で使った時間が 15ms 未満のときだけ。全体で 30ms まで)
     P -> C : SetBadges(entry.Badges)
   end
 end

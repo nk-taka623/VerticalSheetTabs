@@ -74,7 +74,7 @@ ThisAddIn --> DpiHelper : Excelのウィンドウを渡す
 Ribbon ..> PaneManager : 設定画面を開く\n(ThisAddIn が渡すコールバック)
 
 ' --- 制御 -> Excel (Excelを呼ぶのは PaneManager。FolderStore・HistoryStore・WorkbookSettings は、PaneManager から呼ばれて、渡されたブックを読み書きする)
-PaneManager --> OM : 読み書き\n(0.3から3秒おきに同期)
+PaneManager --> OM : 読み書き\n(通知 OnUpdate を受けて同期)
 PaneManager ..> UIHOST : ペインを作る
 DialogPlacer ..> UIHOST : Excelのダイアログの位置\n(Win32)
 
