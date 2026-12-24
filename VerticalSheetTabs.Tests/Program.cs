@@ -574,6 +574,37 @@ namespace VerticalSheetTabs.Tests
                 Equal(CropHandle.Rotate, CropDrag.HitTest(f, new System.Drawing.PointF(200, 150), 8, false));
                 Equal(CropHandle.None, CropDrag.HitTest(f, new System.Drawing.PointF(150, 120), 8, false));
             });
+            Test("Wallpaper: a part that is kept draws what Render draws, for every size", () =>
+            {
+                using (var src = new System.Drawing.Bitmap(12, 8))
+                {
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 12; x++) src.SetPixel(x, y, System.Drawing.Color.FromArgb(x * 20, y * 30, (x * y * 7) % 256));
+                    var plain = new WallpaperOptions();
+                    var flipped = new WallpaperOptions { Flip = true };
+                    var cut = new WallpaperOptions { Flip = true, Crop = new WallpaperCrop(0.25, 0.1, 0.8, 0.9), Rotation = new WallpaperRotation(30, 0.8) };
+                    foreach (WallpaperOptions o in new[] { plain, flipped, cut })
+                    {
+                        using (Wallpaper.Part part = Wallpaper.CutPart(src, o))
+                        {
+                            foreach (var size in new[] { new System.Drawing.Size(20, 14), new System.Drawing.Size(9, 30) })
+                            {
+                                using (var a = Wallpaper.Render(src, size.Width, size.Height, o))
+                                using (var b = Wallpaper.Render(part, size.Width, size.Height, o, false))
+                                using (var rough = Wallpaper.Render(part, size.Width, size.Height, o, true))
+                                {
+                                    bool same = true;
+                                    for (int y = 0; y < size.Height; y++)
+                                        for (int x = 0; x < size.Width; x++) if (a.GetPixel(x, y) != b.GetPixel(x, y)) same = false;
+                                    True(same, "the same pixels");
+                                    True(rough.Size == size, "the rough one has the same size");
+                                }
+                            }
+                        }
+                    }
+                    True(src.GetPixel(1, 0).R == 20, "the picture itself is still there, and unchanged");
+                }
+            });
             Test("Wallpaper.Render turns the picture before it cuts the part out", () =>
             {
                 // a square picture: red on the left half, blue on the right half

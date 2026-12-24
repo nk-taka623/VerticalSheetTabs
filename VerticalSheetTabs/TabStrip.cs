@@ -1131,18 +1131,44 @@ namespace VerticalSheetTabs
         protected override void OnPaint(PaintEventArgs e)
         {
             _paintTrouble = false;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            _painting = true;
             try
             {
-                PaintAll(e.Graphics);
+                PaintAll(e.Graphics, e.ClipRectangle);
             }
             catch (Exception ex)
             {
                 AddInLog.Error("OnPaint", ex);
                 _paintTrouble = true;
             }
+            finally
+            {
+                _painting = false;
+            }
+            NotePaintTime(watch.Elapsed.TotalMilliseconds);
             if (!_paintTrouble) { _paintFailures = 0; return; }
             try { AfterPaintTrouble(); }
             catch (Exception ex) { AddInLog.Error("AfterPaintTrouble", ex); }
+        }
+
+        private bool _painting;
+
+        // ---- the pace of the motions ----
+        // A motion is drawn every 15 ms. Where a drawing takes long (a slow PC), the pauses between two become longer, so that at least about
+        // half of the time is left for Excel and the user's input. The motions follow the clock: they take as long as ever, with fewer pictures.
+        private const int MotionMs = 15, MotionMaxMs = 60;
+        private double _paintMs; // what a drawing took lately
+
+        private void NotePaintTime(double ms)
+        {
+            _paintMs = _paintMs <= 0 ? ms : _paintMs * 0.7 + ms * 0.3;
+        }
+
+        private void Pace(System.Windows.Forms.Timer timer)
+        {
+            int next = _paintMs * 2 <= MotionMs ? MotionMs : (int)Math.Min(MotionMaxMs, _paintMs * 2);
+            if (next == MotionMs ? timer.Interval != next : Math.Abs(timer.Interval - next) > 4) timer.Interval = next;
         }
 
         private bool _paintTrouble;
@@ -1156,6 +1182,7 @@ namespace VerticalSheetTabs
             if (_font != null) { _font.Dispose(); _font = null; }
             DropWallpaperCache();
             StopWobble();
+            DropStill();
             EndRowAnim();
             EndDoneAnim();
             _paintFailures++;
@@ -1191,13 +1218,161 @@ namespace VerticalSheetTabs
             }
         }
 
-        private void PaintAll(Graphics g)
+        // clip: the part of the control that has to be drawn.
+        private void PaintAll(Graphics g, Rectangle clip)
         {
-            g.Clear(Theme.BarBack);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.Half;
-            DrawWallpaper(g);
+            NoteChanges();
+            if (_animClock != null && StillApplies)
+            {
+                DrawStill(g, clip);
+                DrawWobbling(g);
+                return;
+            }
+            PaintStill(g, clip);
+            DrawWobbling(g);
+            DrawOver(g);
+        }
 
+        // ---- the picture of everything that does not wobble ----
+        // While rows wobble, only the place they move in is drawn again: the rest comes from a picture that is made once. Whatever else makes
+        // the control draw itself (Invalidate) makes the picture worthless, and it is made again at the next drawing.
+        private Bitmap _still;
+        private bool _stillValid;
+        private bool _wobbleStep;        // the invalidation is the one of the wobble itself
+        private Rectangle _wobbleDrawn;  // where the wobbling rows were drawn the last time
+
+        // (what is drawn over the wobbling rows, or moves by itself, is not in the picture: then everything is drawn, as ever)
+        private bool StillApplies
+        {
+            get { return _raClock == null && _dnClock == null && !_ghostOn && _dropIndex < 0 && !Filtering && !_chord && _copiedKey == null; }
+        }
+
+        protected override void OnInvalidated(InvalidateEventArgs e)
+        {
+            if (!_wobbleStep) _stillValid = false;
+            base.OnInvalidated(e);
+        }
+
+        private void DropStill()
+        {
+            _stillValid = false;
+            if (_still != null) { _still.Dispose(); _still = null; }
+        }
+
+        private void DrawStill(Graphics g, Rectangle clip)
+        {
+            Size size = ClientSize;
+            if (size.Width < 1 || size.Height < 1) return;
+            if (_still == null || _still.Size != size)
+            {
+                DropStill();
+                _still = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
+            }
+            if (!_stillValid)
+            {
+                using (Graphics gs = Graphics.FromImage(_still))
+                {
+                    gs.SmoothingMode = SmoothingMode.AntiAlias;
+                    gs.PixelOffsetMode = PixelOffsetMode.Half;
+                    PaintStill(gs, new Rectangle(Point.Empty, size));
+                }
+                _stillValid = !_paintTrouble;
+            }
+            clip.Intersect(new Rectangle(Point.Empty, size));
+            if (clip.Width < 1 || clip.Height < 1) return;
+            var copying = g.CompositingMode;
+            var smoothing = g.InterpolationMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.DrawImage(_still, clip, clip, GraphicsUnit.Pixel);
+            g.CompositingMode = copying;
+            g.InterpolationMode = smoothing;
+        }
+
+        private bool Wobbles(StripRow r)
+        {
+            if (_animClock == null || (_raAdded != null && _raAdded.Contains(RowKey(r)))) return false; // (a row that is coming in has its own motion)
+            if (r.IsFolder) return _animFolders != null && _animFolders.Contains(r.FolderId);
+            return r.Sheet == _animSheet || (_animSheets != null && r.Sheet != null && _animSheets.Contains(r.Sheet));
+        }
+
+        private List<int> WobblingRows()
+        {
+            var found = new List<int>();
+            if (_animClock == null) return found;
+            for (int i = Math.Max(0, _scrollY / Math.Max(1, RowPx)); i < _rows.Count; i++)
+            {
+                int top = RowRect(i).Top + RowAnimDy(i);
+                if (top > AreaBottom + RowPx) break;
+                if (top + RowPx >= 0 && Wobbles(_rows[i])) found.Add(i);
+            }
+            return found;
+        }
+
+        // The move, the turn and the scale of a wobbling row at this moment of the motion.
+        private Matrix WobbleTransform(Rectangle row)
+        {
+            WobbleFrame f = WobbleMotion.At(_animType, _animMs / (double)_wobbleDur, _wobbleAmp / 100.0);
+            var pivot = f.PivotTopLeft
+                ? new PointF(row.Left + Px(InsetLeft), row.Top + Px(PlainTop))
+                : new PointF(row.Left + row.Width / 2f, row.Top + row.Height / 2f);
+            var m = new Matrix();
+            m.Translate(pivot.X + Px(f.Dx), pivot.Y + Px(f.Dy));
+            m.Rotate((float)f.Angle);
+            m.Scale((float)f.ScaleX, (float)f.ScaleY);
+            m.Translate(-pivot.X, -pivot.Y);
+            return m;
+        }
+
+        private Rectangle WobbleRowRect(int index)
+        {
+            Rectangle row = RowRect(index);
+            row.Offset(0, RowAnimDy(index));
+            return row;
+        }
+
+        // The place the wobbling rows cover at this moment, with their shadows and glows.
+        private Rectangle WobblePlace()
+        {
+            Rectangle all = Rectangle.Empty;
+            foreach (int index in WobblingRows())
+            {
+                Rectangle row = WobbleRowRect(index);
+                Rectangle wide = Rectangle.Inflate(row, Px(12), Px(12));
+                var corners = new[] { new PointF(wide.Left, wide.Top), new PointF(wide.Right, wide.Top), new PointF(wide.Right, wide.Bottom), new PointF(wide.Left, wide.Bottom) };
+                using (Matrix m = WobbleTransform(row)) m.TransformPoints(corners);
+                Rectangle place = Rectangle.FromLTRB((int)Math.Floor(corners.Min(p => p.X)) - 1, (int)Math.Floor(corners.Min(p => p.Y)) - 1,
+                    (int)Math.Ceiling(corners.Max(p => p.X)) + 1, (int)Math.Ceiling(corners.Max(p => p.Y)) + 1);
+                all = all.IsEmpty ? place : Rectangle.Union(all, place);
+            }
+            return all;
+        }
+
+        // The next moment of the wobble: the place the rows leave and the one they come to are drawn again.
+        private void StepWobble()
+        {
+            Rectangle place = _wobbleDrawn;
+            if (_animClock == null || _animClock.ElapsedMilliseconds >= _wobbleDur) StopWobble();
+            else
+            {
+                _animMs = _animClock.ElapsedMilliseconds;
+                Rectangle next = WobblePlace();
+                place = place.IsEmpty ? next : next.IsEmpty ? place : Rectangle.Union(place, next);
+                Pace(_animTimer);
+            }
+            if (!StillApplies) { Invalidate(); return; }
+            place.Intersect(ClientRectangle);
+            if (place.Width < 1 || place.Height < 1) return;
+            _wobbleStep = true;
+            try { Invalidate(place); }
+            finally { _wobbleStep = false; }
+        }
+
+        // A newly selected sheet, and the folders that have just been opened or closed, start the wobble.
+        private void NoteChanges()
+        {
             // a newly selected sheet, and the folders that have just been opened or closed, start the wobble (the first ones seen do not)
             if (!IsSample)
             {
@@ -1247,12 +1422,20 @@ namespace VerticalSheetTabs
                 bool wobbleSheet = sheetChanged && !(_raAdded != null && _active != null && _raAdded.Contains("S:" + _active));
                 if ((wobbleSheet || toggled != null) && !_ghostOn) StartWobble(wobbleSheet ? _active : null, toggled, opened);
             }
+        }
+
+        // Everything but the wobbling rows and what lies over them. Rows outside the clip are left out.
+        private void PaintStill(Graphics g, Rectangle clip)
+        {
+            g.Clear(Theme.BarBack);
+            DrawWallpaper(g);
 
             // the tabs scroll inside the area above the pinned "+" row
-            g.SetClip(new Rectangle(0, AreaTop, ClientSize.Width, AreaHeight));
+            GraphicsState whole = g.Save();
+            g.SetClip(new Rectangle(0, AreaTop, ClientSize.Width, AreaHeight), CombineMode.Intersect);
             if (!Translucent) DrawFolderOutlines(g); // (with transparent rows, the line goes over them: under them, they would dim it)
             int first = Math.Max(0, _scrollY / Math.Max(1, RowPx));
-            var wobbling = new List<int>();
+            int margin = Px(12); // (shadows and glows reach into the neighbours)
             var comingIn = new List<int>();
             for (int i = first; i < _rows.Count; i++)
             {
@@ -1262,7 +1445,7 @@ namespace VerticalSheetTabs
                 if (row.Bottom < 0) continue;
                 row = RowAnimIndent(row, _rows[i]);
                 if (_raAdded != null && _raAdded.Contains(RowKey(_rows[i]))) comingIn.Add(i);
-                else if (_animClock != null && (_rows[i].IsFolder ? (_animFolders != null && _animFolders.Contains(_rows[i].FolderId)) : (_rows[i].Sheet == _animSheet || (_animSheets != null && _rows[i].Sheet != null && _animSheets.Contains(_rows[i].Sheet))))) wobbling.Add(i);
+                else if (Wobbles(_rows[i]) || row.Bottom + margin < clip.Top || row.Top - margin > clip.Bottom) continue;
                 else
                 {
                     DrawRowGuarded(g, _rows[i], row);
@@ -1272,26 +1455,39 @@ namespace VerticalSheetTabs
             if (Translucent) DrawFolderOutlines(g);
             DrawRowAnim(g, comingIn);
             DrawDoneAnim(g);
-            foreach (int index in wobbling)
+            g.Restore(whole);
+
+            if (HasChrome) DrawToolRow(g);
+            if (ShowAllButtons) DrawAllButtons(g);
+            if (HasChrome) DrawPlus(g);
+        }
+
+        // The wobbling rows lie over their neighbours.
+        private void DrawWobbling(Graphics g)
+        {
+            _wobbleDrawn = Rectangle.Empty;
+            if (_animClock == null) return;
+            GraphicsState whole = g.Save();
+            g.SetClip(new Rectangle(0, AreaTop, ClientSize.Width, AreaHeight), CombineMode.Intersect);
+            foreach (int index in WobblingRows())
             {
-                if (_animClock == null) break;
-                Rectangle row = RowRect(index);
-                row.Offset(0, RowAnimDy(index));
-                WobbleFrame f = WobbleMotion.At(_animType, _animClock.ElapsedMilliseconds / (double)_wobbleDur, _wobbleAmp / 100.0);
-                var pivot = f.PivotTopLeft
-                    ? new PointF(row.Left + Px(InsetLeft), row.Top + Px(PlainTop))
-                    : new PointF(row.Left + row.Width / 2f, row.Top + row.Height / 2f);
+                Rectangle row = WobbleRowRect(index);
                 GraphicsState state = g.Save();
-                g.TranslateTransform(pivot.X + Px(f.Dx), pivot.Y + Px(f.Dy));
-                g.RotateTransform((float)f.Angle);
-                g.ScaleTransform((float)f.ScaleX, (float)f.ScaleY);
-                g.TranslateTransform(-pivot.X, -pivot.Y);
+                using (Matrix m = WobbleTransform(row)) g.MultiplyTransform(m);
                 _transforming = true;
                 try { DrawRowGuarded(g, _rows[index], row); }
                 finally { _transforming = false; g.Restore(state); }
             }
+            g.Restore(whole);
+            _wobbleDrawn = WobblePlace();
+        }
 
-            DrawCopyIcon(g, wobbling);
+        // What lies over all rows.
+        private void DrawOver(Graphics g)
+        {
+            GraphicsState whole = g.Save();
+            g.SetClip(new Rectangle(0, AreaTop, ClientSize.Width, AreaHeight), CombineMode.Intersect);
+            DrawCopyIcon(g, WobblingRows());
 
             if (_dropIndex >= 0 && _rows.Count > 0)
             {
@@ -1300,11 +1496,7 @@ namespace VerticalSheetTabs
             }
             DrawGhost(g);
             DrawSearchChoice(g);
-            g.ResetClip();
-            if (HasChrome) DrawToolRow(g);
-
-            if (ShowAllButtons) DrawAllButtons(g);
-            if (HasChrome) DrawPlus(g);
+            g.Restore(whole);
         }
 
         // ---- the wallpaper and the transparent rows ----
@@ -1361,6 +1553,7 @@ namespace VerticalSheetTabs
             if (!reload && _wpOptions.SameAs(options)) return;
             if (reload)
             {
+                DropWallpaperCache(); // (the part may be the picture itself)
                 if (_wpSource != null) { _wpSource.Dispose(); _wpSource = null; }
                 _wpSource = path.Length > 0 ? Wallpaper.Load(path) : null;
                 _wpLoadedPath = path;
@@ -1371,8 +1564,69 @@ namespace VerticalSheetTabs
             Invalidate();
         }
 
+        // The size of the area changes many times in a row while the user drags the edge of the pane: the wallpaper is then laid out roughly,
+        // and finely a moment after the last change. A single change is laid out finely at once.
+        private Wallpaper.Part _wpPart;     // the part of the picture that is used, kept while the size changes
+        private readonly System.Diagnostics.Stopwatch _wpLaidOut = new System.Diagnostics.Stopwatch();
+        private System.Windows.Forms.Timer _wpTimer;
+        private const int WallpaperSettleMs = 250;
+
+        private void LayOutWallpaper(Size size)
+        {
+            bool rough = _wpCache != null && _wpLaidOut.IsRunning && _wpLaidOut.ElapsedMilliseconds < WallpaperSettleMs;
+            if (_wpCache != null) { _wpCache.Dispose(); _wpCache = null; }
+            if (_wpPart == null) _wpPart = Wallpaper.CutPart(_wpSource, _wpOptions);
+            _wpCache = Wallpaper.Render(_wpPart, size.Width, size.Height, _wpOptions, rough);
+            _wpCacheSize = size;
+            _wpLaidOut.Restart();
+            _wpRough = rough;
+            if (_wpTimer == null)
+            {
+                _wpTimer = new System.Windows.Forms.Timer { Interval = WallpaperSettleMs };
+                _wpTimer.Tick += (s, e) => WallpaperSettled();
+            }
+            _wpTimer.Stop();
+            _wpTimer.Start();
+        }
+
+        private bool _wpRough;
+
+        private void WallpaperSettled()
+        {
+            _wpTimer.Stop();
+            _wpLaidOut.Reset();
+            try
+            {
+                if (_wpRough && _wpCache != null)
+                {
+                    Bitmap fine = Wallpaper.Render(_wpPart, _wpCacheSize.Width, _wpCacheSize.Height, _wpOptions, false);
+                    if (fine != null)
+                    {
+                        _wpCache.Dispose();
+                        _wpCache = fine;
+                        Invalidate();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AddInLog.Error("WallpaperSettled", ex); // (the rough one stays)
+            }
+            _wpRough = false;
+            DropWallpaperPart();
+        }
+
+        private void DropWallpaperPart()
+        {
+            if (_wpPart != null) { _wpPart.Dispose(); _wpPart = null; }
+        }
+
         private void DropWallpaperCache()
         {
+            if (_wpTimer != null) _wpTimer.Stop();
+            _wpLaidOut.Reset();
+            _wpRough = false;
+            DropWallpaperPart();
             if (_wpCache != null) { _wpCache.Dispose(); _wpCache = null; }
             _wpCacheSize = Size.Empty;
         }
@@ -1401,9 +1655,7 @@ namespace VerticalSheetTabs
                 if (area.IsEmpty) return;
                 if (_wpCache == null || _wpCacheSize != area.Size)
                 {
-                    DropWallpaperCache();
-                    _wpCache = Wallpaper.Render(_wpSource, area.Width, area.Height, _wpOptions);
-                    _wpCacheSize = area.Size;
+                    LayOutWallpaper(area.Size);
                 }
                 if (_wpCache == null) return;
                 var mode = g.CompositingMode;
@@ -1515,6 +1767,7 @@ namespace VerticalSheetTabs
                 _dnTimer.Tick += (s, e) =>
                 {
                     if (_dnClock == null || _dnClock.ElapsedMilliseconds >= DoneAnimMs) EndDoneAnim();
+                    Pace(_dnTimer);
                     Invalidate();
                 };
             }
@@ -1751,6 +2004,7 @@ namespace VerticalSheetTabs
                 _raTimer.Tick += (s, e) =>
                 {
                     if (_raClock == null || _raClock.ElapsedMilliseconds >= RowAnimMs) EndRowAnim();
+                    Pace(_raTimer);
                     Invalidate();
                 };
             }
@@ -3026,6 +3280,7 @@ namespace VerticalSheetTabs
         private HashSet<string> _folderSel = new HashSet<string>();
         private bool _folderSelSeen;
         private System.Diagnostics.Stopwatch _animClock;
+        private long _animMs; // the moment of the motion that is drawn (set by the timer, so that the place to draw is known beforehand)
         private System.Windows.Forms.Timer _animTimer;
         private string _lastActive;
         private bool _activeSeen;
@@ -3073,17 +3328,14 @@ namespace VerticalSheetTabs
             _animFolders = folders;
             _animSheets = sheets;
             _animClock = System.Diagnostics.Stopwatch.StartNew();
+            _animMs = 0;
             if (_animTimer == null)
             {
                 _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
-                _animTimer.Tick += (s, e) =>
-                {
-                    if (_animClock == null || _animClock.ElapsedMilliseconds >= _wobbleDur) StopWobble();
-                    Invalidate();
-                };
+                _animTimer.Tick += (s, e) => StepWobble();
             }
             _animTimer.Start();
-            Invalidate();
+            if (!_painting) Invalidate(); // (a drawing that has found the change draws the rows itself)
         }
 
         private void StopWobble()
@@ -3093,6 +3345,7 @@ namespace VerticalSheetTabs
             _animSheet = null;
             _animFolders = null;
             _animSheets = null;
+            DropStill();
         }
 
         private bool Glass { get { return _selectStyle == SelectStyle.FrostedGlass || _selectStyle == SelectStyle.GlossyGlass || _selectStyle == SelectStyle.FrostedGlass2; } }
@@ -5079,6 +5332,8 @@ namespace VerticalSheetTabs
                 if (_copiedTimer != null) _copiedTimer.Dispose();
                 if (_repaintTimer != null) _repaintTimer.Dispose();
                 DisposeWallpaper();
+                if (_wpTimer != null) _wpTimer.Dispose();
+                DropStill();
                 _tip.Dispose();
             }
             base.Dispose(disposing);

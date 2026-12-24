@@ -229,17 +229,42 @@ namespace VerticalSheetTabs
             }
         }
 
+        // The part of the picture that is used, turned over, turned and cut out as the settings say. It does not depend on the size of the
+        // area, so that it can be kept while the area changes its size.
+        public sealed class Part : IDisposable
+        {
+            internal Bitmap Picture;
+            internal bool Own;      // (not the source itself)
+            internal bool Cropped;
+
+            public void Dispose()
+            {
+                if (Own && Picture != null) Picture.Dispose();
+                Picture = null;
+            }
+        }
+
         // Draws the wallpaper into a transparent bitmap of the size of the area. The caller draws it where the area is.
         public static Bitmap Render(Bitmap source, int areaW, int areaH, WallpaperOptions o)
         {
             if (source == null || areaW < 1 || areaH < 1) return null;
-            if (!o.Flip) return RenderPart(source, areaW, areaH, o);
+            using (Part part = CutPart(source, o)) return Render(part, areaW, areaH, o, false);
+        }
+
+        // Null when it cannot be made.
+        public static Part CutPart(Bitmap source, WallpaperOptions o)
+        {
+            if (source == null) return null;
+            if (!o.Flip) return CutUnflipped(source, o);
             Bitmap turned = null;
+            Part part = null;
             try
             {
                 turned = (Bitmap)source.Clone();
                 turned.RotateFlip(RotateFlipType.RotateNoneFlipX);
-                return RenderPart(turned, areaW, areaH, o);
+                part = CutUnflipped(turned, o);
+                if (part != null && !part.Own) part.Own = true; // (the whole turned-over picture: the part keeps it)
+                return part;
             }
             catch (Exception)
             {
@@ -247,11 +272,11 @@ namespace VerticalSheetTabs
             }
             finally
             {
-                if (turned != null) turned.Dispose();
+                if (turned != null && (part == null || part.Picture != turned)) turned.Dispose();
             }
         }
 
-        private static Bitmap RenderPart(Bitmap source, int areaW, int areaH, WallpaperOptions o)
+        private static Part CutUnflipped(Bitmap source, WallpaperOptions o)
         {
             // The part of the picture that is used: the layout works with its size, the drawing takes its pixels.
             bool outside = !o.Crop.WithinPicture;
@@ -259,36 +284,40 @@ namespace VerticalSheetTabs
             bool rotated = !o.Rotation.IsIdentity;
             bool general = rotated || outside;   // (the part is drawn from the picture with a transform: turned, or reaching outside it)
             bool cropped = general || src.X != 0 || src.Y != 0 || src.Width != source.Width || src.Height != source.Height;
+            if (!cropped) return new Part { Picture = source };
             // (turned: the part is cut from the turned picture, and its size can differ from the frame's by the zoom)
             WallpaperRotation turn = o.Rotation.Normalize();
             RectangleF place = general ? TurnedPartPlace(src, source.Size, turn) : RectangleF.Empty;
             Size used = general ? new Size((int)Math.Ceiling(place.Width - 1e-3), (int)Math.Ceiling(place.Height - 1e-3)) : src.Size;
             if (used.Width < 1 || used.Height < 1) return null;
-            WallpaperLayout lay = Layout(used.Width, used.Height, areaW, areaH, o);
             // The smoothing looks at the neighbours of a pixel, even outside the part that is drawn: the part is cut out into a bitmap
             // of its own (drawn whole, with its edge pixels mirrored), so that nothing from outside it bleeds into its edges.
-            Bitmap picture = source;
-            bool ownPicture = false;
-            if (cropped)
+            try
             {
-                try
-                {
-                    picture = general ? RotatedPart(source, place, used, turn, Color.Transparent) : source.Clone(src, PixelFormat.Format32bppPArgb);
-                    if (picture == null) return null;
-                    ownPicture = true;
-                }
-                catch (Exception)
-                {
-                    return null;
-                }
+                Bitmap picture = general ? RotatedPart(source, place, used, turn, Color.Transparent) : source.Clone(src, PixelFormat.Format32bppPArgb);
+                return picture == null ? null : new Part { Picture = picture, Own = true, Cropped = true };
             }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        // rough: quickly, with less smoothing (while the size of the area is being changed).
+        public static Bitmap Render(Part part, int areaW, int areaH, WallpaperOptions o, bool rough)
+        {
+            if (part == null || part.Picture == null || areaW < 1 || areaH < 1) return null;
+            Bitmap picture = part.Picture;
+            bool cropped = part.Cropped;
+            InterpolationMode smooth = rough ? InterpolationMode.Bilinear : InterpolationMode.HighQualityBicubic;
+            WallpaperLayout lay = Layout(picture.Width, picture.Height, areaW, areaH, o);
             var bmp = new Bitmap(areaW, areaH, PixelFormat.Format32bppPArgb);
             try
             {
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
                     g.Clear(Color.Transparent);
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.InterpolationMode = smooth;
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     if (lay.Tile && (long)lay.Width * lay.Height <= 8L * 1024 * 1024)
                     {
@@ -301,7 +330,7 @@ namespace VerticalSheetTabs
                             using (Graphics tg = Graphics.FromImage(tile))
                             using (ImageAttributes attrs = EdgeAttributes(cropped))
                             {
-                                tg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                tg.InterpolationMode = smooth;
                                 tg.PixelOffsetMode = PixelOffsetMode.HighQuality;
                                 tg.DrawImage(picture, new Rectangle(0, 0, lay.Width, lay.Height), 0, 0, picture.Width, picture.Height, GraphicsUnit.Pixel, attrs);
                             }
@@ -333,10 +362,6 @@ namespace VerticalSheetTabs
             {
                 bmp.Dispose();
                 return null;
-            }
-            finally
-            {
-                if (ownPicture) picture.Dispose();
             }
         }
     }

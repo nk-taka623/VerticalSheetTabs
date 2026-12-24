@@ -28,8 +28,9 @@ else
 end
 
 loop 揺れの長さ (WobbleDur 300から1200ms) の間
-  T -> S : Tick
-  S -> S : Invalidate
+  T -> S : Tick (StepWobble。描画が遅いPCでは、間隔を最長60msまで広げる)
+  S -> S : 前の位置と次の位置だけを Invalidate
+  S -> S : 揺れない部分は、取っておいた1枚の絵から写す\n(ほかの変更があれば、絵を作り直す)
   S -> W : At(種類, 経過 t, 大きさ) → 移動・回転・拡大縮小
   S -> S : 揺れている行を最後に描く (ほかの行の上。文字はグレースケール)
 end
