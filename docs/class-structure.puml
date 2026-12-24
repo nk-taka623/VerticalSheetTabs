@@ -1,5 +1,5 @@
 @startuml
-title クラス図: 主なクラスと関係 (v1.7.12)
+title クラス図: 主なクラスと関係 (v1.7.13)
 skinparam shadowing false
 skinparam classAttributeIconSize 0
 skinparam linetype polyline

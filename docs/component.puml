@@ -1,5 +1,5 @@
 @startuml
-title VerticalSheetTabs コンポーネント図 (v1.7.12)
+title VerticalSheetTabs コンポーネント図 (v1.7.13)
 left to right direction
 skinparam componentStyle uml2
 skinparam shadowing false
